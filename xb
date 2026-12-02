@@ -11,7 +11,7 @@ readonly CONFIG_DIR="/etc/xbnode"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.2.0"
+readonly SCRIPT_VERSION="0.3.0"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -41,6 +41,7 @@ xb - V2bX 风格的 Xboard-Node 管理器
   xb start                   启动服务
   xb update                  升级 Xboard-Node
   xb update-script           从 GitHub 更新 xb 管理脚本
+  xb ports                   管理防火墙端口和 Hy2 跳跃
   xb config                  查看当前配置提示
   xb uninstall               卸载并保留配置
   xb uninstall --purge       卸载并删除本工具配置
@@ -366,6 +367,197 @@ show_version() {
     fi
 }
 
+# Network changes use the host's active firewall. No firewall is enabled here.
+firewall_detect() {
+    local ufw_status='' ufw_active=0 firewalld_active=0
+    if command -v ufw >/dev/null 2>&1; then
+        ufw_status=$(LC_ALL=C ufw status) || return 1
+        [[ $ufw_status == 'Status: active'* ]] && ufw_active=1
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewalld_active=1
+    fi
+    case "$ufw_active:$firewalld_active" in
+        1:0) FIREWALL=ufw ;;
+        0:1) FIREWALL=firewalld ;;
+        1:1) log_error 'UFW 和 firewalld 同时运行，请先确认由哪个防火墙管理入站规则。'; return 1 ;;
+        *) log_error '未检测到运行中的 UFW 或 firewalld。'; return 1 ;;
+    esac
+}
+
+port_input() {
+    local prompt="$1" first last
+    while true; do
+        read -r -p "$prompt（回车取消）: " PORT_INPUT || return 1
+        [[ -n $PORT_INPUT ]] || return 1
+        if [[ $PORT_INPUT =~ ^([1-9][0-9]{0,4})(-([1-9][0-9]{0,4}))?$ ]]; then
+            first=${BASH_REMATCH[1]}
+            last=${BASH_REMATCH[3]:-$first}
+            if (( first <= last && last <= 65535 )); then
+                if (( first == last )); then PORT_INPUT=$first; fi
+                return 0
+            fi
+        fi
+        log_warn '请输入 1–65535 内的单个端口或连续范围，例如 443 或 20000-20020。'
+    done
+}
+
+firewalld_zone() {
+    local zones default zone
+    zones=$(firewall-cmd --get-active-zones) || return 1
+    default=$(firewall-cmd --get-default-zone) || return 1
+    printf '%s\n' '当前活动区域和网卡：' "$zones"
+    read -r -p "入口所在区域 [${default}]（q 取消）: " zone || return 1
+    FW_ZONE=${zone:-$default}
+    [[ $FW_ZONE != q ]] || return 1
+    if [[ ! $FW_ZONE =~ ^[a-zA-Z0-9_-]+$ ]] || ! firewall-cmd --zone="$FW_ZONE" --list-all >/dev/null; then
+        log_error '防火墙区域无效。'
+        return 1
+    fi
+}
+
+firewall_confirm() {
+    local answer
+    read -r -p "$1 [y/N]: " answer || return 1
+    [[ $answer == [yY] ]]
+}
+
+# Change only the exact entry, and restore the runtime state if saving fails.
+firewalld_change() {
+    local action="$1" kind="$2" value="$3" inverse runtime_changed=0 status
+    local -a zone=("--zone=$FW_ZONE")
+    if [[ $action == add ]]; then inverse=remove; else inverse=add; fi
+    if firewall-cmd "${zone[@]}" "--query-$kind=$value" >/dev/null; then status=0; else status=$?; fi
+    if (( status > 1 )); then return "$status"; fi
+    if [[ $action:$status == add:1 || $action:$status == remove:0 ]]; then
+        firewall-cmd "${zone[@]}" "--$action-$kind=$value" || return 1
+        runtime_changed=1
+    fi
+    if firewall-cmd --permanent "${zone[@]}" "--query-$kind=$value" >/dev/null; then status=0; else status=$?; fi
+    if (( status <= 1 )); then
+        if [[ $action:$status == add:0 || $action:$status == remove:1 ]]; then return 0; fi
+        firewall-cmd --permanent "${zone[@]}" "--$action-$kind=$value" && return 0
+    fi
+    log_error '保存永久规则失败。'
+    if (( runtime_changed )); then
+        firewall-cmd "${zone[@]}" "--$inverse-$kind=$value" || log_error '运行规则恢复失败，请查看当前防火墙规则。'
+    fi
+    return 1
+}
+
+firewall_port() {
+    local action="$1" protocol ports label='放行'
+    [[ $action == add ]] || label='撤销放行'
+    read -r -p '协议 [1=TCP，2=UDP，回车取消]: ' protocol || return 1
+    case "$protocol" in
+        1) protocol=tcp ;; 2) protocol=udp ;; '') return 0 ;;
+        *) log_warn '请选择 1 或 2。'; return 1 ;;
+    esac
+    port_input '端口或范围' || return 0
+    ports=$PORT_INPUT
+    if [[ $FIREWALL == firewalld ]]; then
+        firewalld_zone || return 1
+        firewall_confirm "确认在 ${FW_ZONE} 区域${label} ${ports}/${protocol}（所有来源）？" || return 0
+        firewalld_change "$action" port "$ports/$protocol" || return 1
+    else
+        firewall_confirm "确认用 UFW ${label} ${ports}/${protocol}（所有来源）？" || return 0
+        if [[ $action == add ]]; then
+            ufw allow "${ports/-/:}/$protocol" || return 1
+        else
+            ufw --force delete allow "${ports/-/:}/$protocol" || return 1
+        fi
+    fi
+    log_info '端口规则操作完成。'
+}
+
+firewalld_hop_conflicts() {
+    local first="$1" last="$2" desired="$3" phase rules rule span left right
+    local -a options entries
+    for phase in runtime permanent; do
+        options=("--zone=$FW_ZONE")
+        [[ $phase != permanent ]] || options+=(--permanent)
+        rules=$(firewall-cmd "${options[@]}" --list-forward-ports) || return 1
+        # Normalise the whitespace used to separate the forward-port entries.
+        IFS=' ' read -r -a entries <<< "${rules//$'\n'/ }"
+        for rule in "${entries[@]}"; do
+            [[ $rule != "$desired" && $rule != "$desired:toaddr=" ]] || continue
+            [[ $rule =~ ^port=([0-9]{1,5})(-([0-9]{1,5}))?:proto=udp: ]] || continue
+            left=$((10#${BASH_REMATCH[1]}))
+            span=${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}
+            right=$((10#$span))
+            if (( first <= right && last >= left )); then
+                log_error "跳跃范围与现有 UDP 转发冲突：$rule"
+                return 1
+            fi
+        done
+    done
+}
+
+firewall_hop() {
+    local action="$1" listener range first last rule label='添加'
+    if [[ $FIREWALL != firewalld ]]; then
+        log_warn '端口跳跃由 firewalld 管理。当前 UFW 可在此菜单放行 UDP 监听端口。'
+        return 1
+    fi
+    [[ $action == add ]] || label='撤销'
+    port_input 'Hy2 实际 UDP 监听端口' || return 0
+    listener=$PORT_INPUT
+    if [[ $listener == *-* ]]; then log_error '监听端口必须是单个端口。'; return 1; fi
+    port_input '公网 UDP 跳跃范围（例如 20000-20020）' || return 0
+    range=$PORT_INPUT
+    if [[ $range != *-* ]]; then log_error '请填写至少包含两个端口的范围。'; return 1; fi
+    first=${range%-*}
+    last=${range#*-}
+    if (( listener >= first && listener <= last )); then
+        log_error '请选择与实际监听端口分开的跳跃范围。'
+        return 1
+    fi
+    firewalld_zone || return 1
+    rule="port=$range:proto=udp:toport=$listener"
+    if [[ $action == add ]]; then firewalld_hop_conflicts "$first" "$last" "$rule" || return 1; fi
+    log_info '请确认此范围没有被其他服务使用。'
+    firewall_confirm "确认${label} ${FW_ZONE} 区域 IPv4 UDP ${range} → 本机 ${listener}？" || return 0
+    firewalld_change "$action" forward-port "$rule" || return 1
+    log_info '跳跃规则操作完成。请同步 Xboard 节点对外端口范围并刷新客户端订阅。'
+}
+
+firewall_show() {
+    if [[ $FIREWALL == ufw ]]; then
+        ufw status numbered
+    else
+        firewalld_zone || return 1
+        firewall-cmd --zone="$FW_ZONE" --list-all || return 1
+        printf '\n永久规则\n'
+        firewall-cmd --permanent --zone="$FW_ZONE" --list-all
+    fi
+}
+
+ports_menu() (
+    require_root
+    firewall_detect || return 1
+    local choice
+    while true; do
+        printf '\n端口管理 · %s\n' "$FIREWALL"
+        printf '%s\n' '  1. 查看现有规则' '  2. 放行 TCP/UDP 端口' '  3. 撤销端口放行'
+        if [[ $FIREWALL == firewalld ]]; then
+            printf '%s\n' '  4. 添加 Hy2 端口跳跃' '  5. 撤销 Hy2 端口跳跃'
+        else
+            printf '%s\n' '  当前 UFW 仅支持端口放行。'
+        fi
+        printf '%s\n' '  0. 返回'
+        read -r -p '请输入选择: ' choice || return 0
+        case "$choice" in
+            1) firewall_show || log_warn '查看规则失败。' ;;
+            2) firewall_port add || log_warn '未完成端口操作。' ;;
+            3) firewall_port remove || log_warn '未完成端口操作。' ;;
+            4) firewall_hop add || log_warn '未完成跳跃操作。' ;;
+            5) firewall_hop remove || log_warn '未完成跳跃操作。' ;;
+            0) return 0 ;;
+            *) log_warn '请选择菜单中的数字。' ;;
+        esac
+    done
+)
+
 menu() {
     while true; do
         clear 2>/dev/null || true
@@ -391,12 +583,13 @@ menu() {
         echo "  13. 查看保存的配置"
         echo "  14. 查看版本"
         echo "  15. 从 GitHub 更新管理脚本"
+        echo "  16. 端口管理"
         echo "------------------------------------------------------------"
         echo "  20. 退出"
         echo
         show_menu_status
         echo
-        read -r -p "请输入选择 [0-20]: " choice
+        read -r -p "请输入选择 [0-20]: " choice || return 0
         case "$choice" in
             0) install_node; pause_menu ;;
             1) install_node; pause_menu ;;
@@ -414,6 +607,7 @@ menu() {
             13) show_config_hint; pause_menu ;;
             14) show_version; pause_menu ;;
             15) update_script; pause_menu ;;
+            16) ports_menu || pause_menu ;;
             20) exit 0 ;;
             *) log_warn "请输入正确的数字 [0-20]"; pause_menu ;;
         esac
@@ -430,6 +624,7 @@ main() {
         enable|disable) manage_service "$command" ;;
         update|upgrade) update_node ;;
         config) show_config_hint ;;
+        ports) ports_menu ;;
         version) show_version ;;
         update-script|updatescript|update_shell) update_script ;;
         uninstall) shift; uninstall_node "$@" ;;
