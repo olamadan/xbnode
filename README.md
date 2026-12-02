@@ -9,7 +9,7 @@
 发布到 GitHub 后，把 `install.sh` 中的 `SCRIPT_URL` 改成仓库里 `xbnode` 文件的 Raw 地址，然后在 Linux 节点服务器上执行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/你的用户名/xbnode/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/olamadan/xbnode/main/install.sh | sudo bash
 ```
 
 脚本会安装 `/usr/local/bin/xbnode` 并进入菜单。首次安装选择“安装或重新配置节点”，填写：
