@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.10"
+readonly SCRIPT_VERSION="0.3.11"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -181,7 +181,7 @@ prompt_secret() {
 
 # Indexes match the menu numbers. Variable transports are selected at diagnosis time.
 readonly -a NODE_TYPE_LABELS=(
-    [1]='Hy2' [2]='VLESS' [3]='VMess' [4]='Trojan' [5]='Shadowsocks'
+    [1]='Hy2' [2]='VLESS（含 REALITY）' [3]='VMess' [4]='Trojan' [5]='Shadowsocks'
     [6]='Hysteria v1' [7]='TUIC' [8]='Naive' [9]='SOCKS' [10]='HTTP'
     [11]='AnyTLS' [12]='Mieru' [13]='VLESS XHTTP'
 )
@@ -213,6 +213,9 @@ readonly -a NODE_PANEL_TYPES=( [1]=hysteria [2]=vless [3]=vmess [4]=trojan [5]=s
 
 prompt_protocol_kernel() {
     local protocol="$1" preferred="$2" default=1 choice
+    if [[ $protocol == 2 || $protocol == 13 ]]; then
+        log_info '要用 REALITY，请在 Xboard 编辑该 VLESS 节点，将「安全性」设为 Reality。这里选择运行内核。' >&2
+    fi
     case "$protocol" in
         13) printf xray; return 0 ;;
         2|3|4|5|9|10) ;;
