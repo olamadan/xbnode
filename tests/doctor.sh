@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+source <(sed '$d' xb)
+require_root() { :; }
+
+systemctl() {
+    printf '%s\n' "${mock_state:-active}"
+    [[ ${mock_state:-active} == active ]]
+}
+
+ss() {
+    case "$*" in
+        *'-t sport = :80') printf 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=11,fd=9))\n' ;;
+        *'-u sport = :11645') printf 'UNCONN 0 0 *:11645 *:* users:(("xboard-node",pid=42,fd=11))\n' ;;
+        *'-t sport = :443') return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+journalctl() {
+    [[ ${mock_journal_failed:-0} == 0 ]] || return 1
+    printf '%s\n' "${mock_logs:-}"
+}
+
+mock_logs=$'ERROR failed to apply runtime cert config error=obtain certificate: HTTP 403 - Invalid response from http://node.example.com/.well-known/acme-challenge/fixture-secret: 400\nINFO config updated'
+report=$(node_doctor 2>&1 <<< $'1\n11645')
+[[ $report == *'正在监听 11645/UDP'* && $report == *'ACME HTTP-01 验证收到了错误响应'* && $report == *nginx* ]]
+[[ $report != *fixture-secret* && $report != *'面板鉴权'* ]]
+
+mock_logs+=$'\nINFO cert: material updated, has_cert=true'
+report=$(node_doctor 2>&1 <<< $'0')
+[[ $report != *'ACME HTTP-01'* && $report == *'没有发现可识别的常见错误'* ]]
+
+mock_logs=$'ERROR transport "xhttp" is not supported by sing-box kernel; use xray kernel instead\nERROR bind: address already in use\nERROR failed to fetch config: status 401: invalid token'
+report=$(mock_state=failed node_doctor 2>&1 <<< $'2\n100-200\n443')
+[[ $report == *'服务状态为 failed'* && $report == *'请输入单个服务端口'* && $report == *'未监听 443/TCP'* ]]
+[[ $report == *'VLESS XHTTP 请核对是否选了 Xray'* && $report == *'端口被占用'* && $report == *'面板鉴权'* ]]
+report=$(mock_journal_failed=1 node_doctor 2>&1 </dev/null)
+[[ $report == *'无法读取日志'* ]]
+printf '节点诊断模拟测试通过\n'
