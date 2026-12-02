@@ -13,7 +13,7 @@ ss() {
     case "$*" in
         *'-t sport = :80') printf 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=11,fd=9))\n' ;;
         *'-u sport = :11645') printf 'UNCONN 0 0 *:11645 *:* users:(("xboard-node",pid=42,fd=11))\n' ;;
-        *'-t sport = :443') return 0 ;;
+        *'-'[tu]' sport = :443') return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -38,4 +38,29 @@ report=$(mock_state=failed node_doctor 2>&1 <<< $'2\n100-200\n443')
 [[ $report == *'VLESS XHTTP 请核对是否选了 Xray'* && $report == *'端口被占用'* && $report == *'面板鉴权'* ]]
 report=$(mock_journal_failed=1 node_doctor 2>&1 </dev/null)
 [[ $report == *'无法读取日志'* ]]
+# Exercise the same menu numbers on both the installer and diagnostics.
+for node_type in {1..13}; do
+    selected_kernel=$(prompt_kernel singbox 2>/dev/null <<< $'3\n'"$node_type")
+    if [[ $node_type == 13 ]]; then
+        [[ $selected_kernel == xray ]]
+    else
+        [[ $selected_kernel == singbox ]]
+    fi
+    case "$node_type" in
+        1|6|7)
+            report=$(node_doctor 2>&1 <<< "$node_type"$'\n11645')
+            [[ $report == *'正在监听 11645/UDP'* ]]
+            ;;
+        5|8|9|12)
+            report=$(node_doctor 2>&1 <<< "$node_type"$'\n\n443')
+            [[ $report == *'未监听 443/TCP'* && $report == *'未监听 443/UDP'* ]]
+            ;;
+        *)
+            report=$(node_doctor 2>&1 <<< "$node_type"$'\n443')
+            [[ $report == *'未监听 443/TCP'* ]]
+            ;;
+    esac
+    if [[ $node_type != 1 ]]; then [[ $report != *'启用了 Hy2 跳跃'* ]]; fi
+done
+[[ $(prompt_kernel xray 2>/dev/null <<< $'3\n0\n') == xray ]]
 printf '节点诊断模拟测试通过\n'
