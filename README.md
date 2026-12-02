@@ -45,7 +45,7 @@ Token 文件权限为 `600`。脚本不会把 Token 写入终端日志。
 ```bash
 xb                       # 进入菜单
 xb install             # 安装或重新配置
-xb add-node            # 添加节点
+xb add-node            # 连续添加节点
 xb list                # 查看节点列表
 xb status              # 查看服务状态
 xb logs                # 查看实时日志
@@ -59,6 +59,10 @@ xb uninstall          # 卸载并保留配置
 xb uninstall --purge  # 删除节点及 xb 配置
 xb uninstall --all    # 完整卸载节点、配置和 xb 命令
 ```
+
+## 同一台服务器添加多个节点
+
+在 Xboard 建好需要绑定的节点，再打开 `xb` 菜单 `12`。同一个面板直接回车使用保存的地址和 Token。逐个输入节点 ID，选 `1`（sing-box）或 `2`（Xray），再输入 `1` 确认。每次添加后服务会短暂重启。看到「继续添加节点」时，回车或输入 `Y` 继续，输入 `N` 完成。
 
 ## 完整卸载
 

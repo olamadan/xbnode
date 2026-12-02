@@ -18,7 +18,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.2"
+readonly SCRIPT_VERSION="0.3.3"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -39,7 +39,7 @@ xb - V2bX 风格的 Xboard-Node 管理器
 用法:
   xb                         进入交互菜单
   xb install                 配置并安装一个节点实例
-  xb add-node                给现有实例添加节点
+  xb add-node                连续添加节点
   xb list                    列出已绑定的节点
   xb status                  查看服务状态
   xb logs                    查看实时日志
@@ -251,22 +251,95 @@ install_node() {
     log_info '安装完成，可运行 xb status 查看状态。'
 }
 
-add_node() {
-    require_root
-    require_base_commands
-    load_config
-    [ -x /usr/local/bin/xbctl ] || { log_error '尚未安装 Xboard-Node，请先运行 xb install。'; return 1; }
-    local node_id
-    if ! node_id=$(prompt_value '要添加的节点 ID' '' validate_node_id) ||
-        ! PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) ||
-        ! PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN"); then
-        log_info '已取消添加节点。'
+panel_binding_key() {
+    local url="${1%%[?#]*}" scheme rest host path=''
+    scheme=${url%%://*}
+    rest=${url#*://}
+    host=${rest%%/*}
+    if [[ $rest == */* ]]; then path=/${rest#*/}; fi
+    printf '%s://%s%s' "${scheme,,}" "${host,,}" "${path%/}"
+}
+
+add_node_binding() (
+    local node_id="$1" kernel="$2" lock_fd rows panel_key id mode panel target rest
+    # Serialize the duplicate check and bind for concurrent xb sessions.
+    ensure_config_dir || return 1
+    exec {lock_fd}>"$LOCK_FILE" || return 1
+    if ! flock -x -w 5 "$lock_fd"; then
+        log_error '正在进行其他节点添加操作，请稍后再试。'
         return 1
     fi
-    /usr/local/bin/xbctl bind add-node --panel "$PANEL_URL" --token "$PANEL_TOKEN" --node-id "$node_id" || return 1
-    DEFAULT_NODE_ID="$node_id"
-    save_config || { log_error '节点已添加，但管理配置保存失败。'; return 1; }
-    log_info '节点已添加。'
+    if ! rows=$("$NODE_CTL" list --output text) || [[ $rows != ID[[:space:]]* ]]; then
+        log_error '无法读取已绑定节点列表。'
+        return 1
+    fi
+    panel_key=$(panel_binding_key "$PANEL_URL")
+    while read -r id mode panel target rest; do
+        if [[ $mode == node && $target == "node_id=$node_id" && $(panel_binding_key "$panel") == "$panel_key" ]]; then
+            log_warn "这个面板的节点 $node_id 已绑定，请选择其他节点。"
+            return 2
+        fi
+    done <<< "$rows"
+    "$NODE_CTL" bind add-node --panel-url "$PANEL_URL" --token "$PANEL_TOKEN" --node-id "$node_id" --kernel "$kernel" || return 1
+)
+
+continue_adding_nodes() {
+    local answer
+    while true; do
+        printf '继续添加节点？[Y/n，回车继续]: ' >&2
+        IFS= read -r answer || return 1
+        case "${answer,,}" in
+            ''|y|yes) return 0 ;;
+            n|no|0) return 1 ;;
+            *) log_warn '请输入 Y 或 N。' ;;
+        esac
+    done
+}
+
+add_node() {
+    require_root
+    [[ -x $NODE_CTL ]] || { log_error '尚未安装 Xboard-Node，请先运行 xb install。'; return 1; }
+    require_command flock
+    load_config
+    local node_id kernel choice rc added=0 result=0
+    if [[ -n $PANEL_URL && -n $PANEL_TOKEN ]]; then
+        printf '  1. 使用已保存的面板 %s\n  2. 输入其他面板\n  0. 返回\n' "$PANEL_URL"
+        while true; do
+            printf '请选择面板 [默认 1]: ' >&2
+            IFS= read -r choice || return 0
+            case "${choice:-1}" in
+                1) break ;;
+                2) PANEL_URL=''; PANEL_TOKEN=''; break ;;
+                0) return 0 ;;
+                *) log_warn '请输入 1、2 或 0。' ;;
+            esac
+        done
+    fi
+    if [[ -z $PANEL_URL || -z $PANEL_TOKEN ]]; then
+        PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) || return 0
+        PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN") || return 0
+    fi
+    log_info '每次添加成功后，Xboard-Node 会短暂重启。'
+    while node_id=$(prompt_value '要添加的节点 ID' '' validate_node_id); do
+        kernel=$(prompt_kernel "$DEFAULT_KERNEL") || break
+        if ! confirm_action "添加节点 $node_id（$kernel）？"; then break; fi
+        if add_node_binding "$node_id" "$kernel"; then
+            added=$((added + 1))
+            log_info "节点 $node_id 已添加。"
+        else
+            rc=$?
+            if [[ $rc == 2 ]]; then continue; fi
+            log_error '添加未完成，请核对当前绑定和服务状态。'
+            result=1
+            break
+        fi
+        continue_adding_nodes || break
+    done
+    if (( added > 0 || result != 0 )); then
+        log_info "本次成功添加 $added 个节点。"
+        "$NODE_CTL" list || log_warn '查看节点列表失败，可运行 xb list 重试。'
+    fi
+    return "$result"
 }
 
 service_action() {
@@ -728,7 +801,7 @@ menu() {
         echo "  10. 取消开机自启"
         echo "------------------------------------------------------------"
         echo "  11. 查看已绑定节点"
-        echo "  12. 添加节点"
+        echo "  12. 连续添加节点"
         echo "  13. 查看保存的配置"
         echo "  14. 查看版本"
         echo "  15. 从 GitHub 更新管理脚本"

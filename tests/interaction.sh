@@ -40,6 +40,48 @@ install_node --panel https://panel.example.net --node-id 99 --kernel singbox --t
 load_config
 [[ $DEFAULT_NODE_ID == 99 && $DEFAULT_KERNEL == singbox ]]
 
+
+# Multi-node menu runs the upstream CLI with the correct flags for each node.
+mkdir -p -- "$(dirname "$NODE_CTL")"
+export XB_TEST_DIR="$tmp"
+cat > "$NODE_CTL" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+    list)
+        printf 'ID  MODE  PANEL  TARGET  SERVICE  HEALTH\n'
+        cat "$XB_TEST_DIR/bindings"
+        ;;
+    bind)
+        [[ $# == 10 && $2 == add-node && $3 == --panel-url && $5 == --token && $7 == --node-id && $9 == --kernel ]]
+        printf '%s|%s|%s\n' "$4" "$8" "${10}" >> "$XB_TEST_DIR/binds"
+        if [[ $8 == 88 ]]; then exit 1; fi
+        [[ $6 == another-token || $6 == other-token ]]
+        printf 'id-%s  node  %s  node_id=%s  active  ok\n' "$8" "$4" "$8" >> "$XB_TEST_DIR/bindings"
+        ;;
+    *) exit 1 ;;
+esac
+MOCK
+command chmod +x "$NODE_CTL" 2>/dev/null || [[ -x $NODE_CTL ]]
+flock() { return "${mock_node_lock_status:-0}"; }
+printf 'existing  node  https://PANEL.example.net/  node_id=99  active  ok\n' > "$tmp/bindings"
+cp -- "$CONFIG_FILE" "$tmp/old-config"
+menu > "$tmp/screen" 2>&1 <<< $'12\n\n99\n2\n1\n21\n1\n1\n\n22\n2\n1\nY\n23\n2\n1\nN\n\n0'
+printf '%s\n' 'https://panel.example.net|21|singbox' 'https://panel.example.net|22|xray' 'https://panel.example.net|23|xray' > "$tmp/expected-binds"
+cmp -- "$tmp/expected-binds" "$tmp/binds"
+cmp -- "$tmp/old-config" "$CONFIG_FILE"
+grep -Fq '本次成功添加 3 个节点' "$tmp/screen"
+if grep -Fq 'another-token' "$tmp/screen"; then exit 1; fi
+add_node <<< $'2\nhttps://other.example.net\nother-token\n21\n1\n1\nn' >/dev/null 2>&1
+grep -Fxq 'https://other.example.net|21|singbox' "$tmp/binds"
+cp -- "$tmp/binds" "$tmp/before-binds"
+add_node <<< $'\n24\n1\n0' >/dev/null 2>&1
+if mock_node_lock_status=1 add_node <<< $'\n24\n1\n1' >/dev/null 2>&1; then exit 1; fi
+cmp -- "$tmp/before-binds" "$tmp/binds"
+if add_node <<< $'\n88\n1\n1\ny\n89\n1\n1' >/dev/null 2>&1; then exit 1; fi
+if grep -Fq '|89|' "$tmp/binds"; then exit 1; fi
+cmp -- "$tmp/old-config" "$CONFIG_FILE"
+
 systemctl() {
     printf '%s\n' "$*" >> "$tmp/systemctl"
     case "$1" in
