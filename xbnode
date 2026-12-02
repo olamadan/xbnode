@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# xbnode - V2bX 风格的 Xboard-Node 管理器
+# 复用 Xboard-Node 官方安装器和 xbctl，不修改节点核心逻辑。
+
+readonly APP_NAME="xbnode"
+readonly INSTALLER_URL="https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh"
+readonly CONFIG_DIR="/etc/xbnode"
+readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
+readonly LOCK_FILE="${CONFIG_DIR}/.lock"
+readonly DEFAULT_KERNEL="singbox"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log_info()  { printf '%b[INFO]%b %s\n' "$GREEN" "$NC" "$*"; }
+log_warn()  { printf '%b[WARN]%b %s\n' "$YELLOW" "$NC" "$*"; }
+log_error() { printf '%b[ERROR]%b %s\n' "$RED" "$NC" "$*" >&2; }
+log_step()  { printf '%b[STEP]%b %b%s%b\n' "$CYAN" "$NC" "$BOLD" "$*" "$NC"; }
+
+usage() {
+    cat <<'EOF'
+xbnode - V2bX 风格的 Xboard-Node 管理器
+
+用法:
+  xbnode                         进入交互菜单
+  xbnode install                 配置并安装一个节点实例
+  xbnode add-node                给现有实例添加节点
+  xbnode list                    列出已绑定的节点
+  xbnode status                  查看服务状态
+  xbnode logs                    查看实时日志
+  xbnode restart                 重启服务
+  xbnode stop                    停止服务
+  xbnode start                   启动服务
+  xbnode update                  升级 Xboard-Node
+  xbnode config                  查看当前配置提示
+  xbnode uninstall               卸载并保留配置
+  xbnode uninstall --purge       卸载并删除本工具配置
+  xbnode help                    显示帮助
+
+非交互安装示例:
+  sudo xbnode install \
+    --panel https://panel.example.com \
+    --token '你的节点通信Token' \
+    --node-id 1 \
+    --kernel singbox
+
+说明:
+  --token 只在内存中传给官方安装器，不写入日志。
+  配置文件权限为 600，路径为 /etc/xbnode/config.env。
+EOF
+}
+
+require_root() {
+    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+        log_error "请使用 root 运行，例如 sudo xbnode install"
+        exit 1
+    fi
+}
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || {
+        log_error "缺少命令: $1"
+        exit 1
+    }
+}
+
+require_base_commands() {
+    require_command curl
+    require_command bash
+    require_command systemctl
+}
+
+ensure_config_dir() {
+    install -d -m 700 "$CONFIG_DIR"
+    touch "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+}
+
+load_config() {
+    PANEL_URL=""
+    PANEL_TOKEN=""
+    DEFAULT_NODE_ID=""
+    DEFAULT_KERNEL="$DEFAULT_KERNEL"
+    if [ -f "$CONFIG_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$CONFIG_FILE"
+    fi
+}
+
+save_config() {
+    ensure_config_dir
+    local tmp
+    tmp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
+    chmod 600 "$tmp"
+    cat > "$tmp" <<EOF
+PANEL_URL=$(shell_quote "$PANEL_URL")
+PANEL_TOKEN=$(shell_quote "$PANEL_TOKEN")
+DEFAULT_NODE_ID=$(shell_quote "${DEFAULT_NODE_ID:-}")
+DEFAULT_KERNEL=$(shell_quote "${DEFAULT_KERNEL:-$DEFAULT_KERNEL}")
+EOF
+    mv -f "$tmp" "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+}
+
+shell_quote() {
+    local quoted
+    printf -v quoted '%q' "$1"
+    printf '%s' "$quoted"
+}
+
+validate_url() {
+    [[ "$1" =~ ^https?://[^[:space:]]+$ ]] || {
+        log_error "面板地址必须以 http:// 或 https:// 开头"
+        return 1
+    }
+}
+
+validate_node_id() {
+    [[ "$1" =~ ^[1-9][0-9]*$ ]] || {
+        log_error "节点 ID 必须是正整数"
+        return 1
+    }
+}
+
+validate_kernel() {
+    case "$1" in
+        singbox|xray) ;;
+        *) log_error "内核只能填写 singbox 或 xray"; return 1 ;;
+    esac
+}
+
+prompt_value() {
+    local prompt="$1" current="${2:-}" value
+    if [ -n "$current" ]; then
+        read -r -p "$prompt [$current]: " value
+        printf '%s' "${value:-$current}"
+    else
+        read -r -p "$prompt: " value
+        printf '%s' "$value"
+    fi
+}
+
+prompt_secret() {
+    local prompt="$1" current="${2:-}" value
+    if [ -n "$current" ]; then
+        read -r -s -p "$prompt [已保存，直接回车保留]: " value
+        printf '\n' >&2
+        printf '%s' "${value:-$current}"
+    else
+        read -r -s -p "$prompt: " value
+        printf '\n' >&2
+        printf '%s' "$value"
+    fi
+}
+
+prepare_settings() {
+    load_config
+    PANEL_URL=$(prompt_value "Xboard 面板地址" "${PANEL_URL:-}")
+    validate_url "$PANEL_URL"
+    PANEL_TOKEN=$(prompt_secret "节点通信 Token" "${PANEL_TOKEN:-}")
+    [ -n "$PANEL_TOKEN" ] || { log_error "Token 不能为空"; return 1; }
+    DEFAULT_NODE_ID=$(prompt_value "节点 ID" "${DEFAULT_NODE_ID:-}")
+    validate_node_id "$DEFAULT_NODE_ID"
+    DEFAULT_KERNEL=$(prompt_value "内核 singbox/xray" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL}")
+    validate_kernel "$DEFAULT_KERNEL"
+    save_config
+}
+
+fetch_installer() {
+    local dest="$1"
+    log_step "获取 Xboard-Node 官方安装器"
+    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        "$INSTALLER_URL" -o "$dest"
+    chmod 700 "$dest"
+}
+
+run_official_installer() {
+    local action="$1" panel="$2" token="$3" node_id="$4" kernel="$5" installer
+    installer=$(mktemp)
+    trap 'rm -f "$installer"' RETURN
+    fetch_installer "$installer"
+    bash "$installer" "$action" --mode node --panel "$panel" --token "$token" \
+        --node-id "$node_id" --kernel "$kernel" --yes
+    rm -f "$installer"
+    trap - RETURN
+}
+
+parse_install_args() {
+    load_config
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --panel|-a) [ "$#" -ge 2 ] || { log_error "--panel 缺少参数"; exit 1; }; PANEL_URL="$2"; shift 2 ;;
+            --token|-t) [ "$#" -ge 2 ] || { log_error "--token 缺少参数"; exit 1; }; PANEL_TOKEN="$2"; shift 2 ;;
+            --node-id|-n) [ "$#" -ge 2 ] || { log_error "--node-id 缺少参数"; exit 1; }; DEFAULT_NODE_ID="$2"; shift 2 ;;
+            --kernel|-k) [ "$#" -ge 2 ] || { log_error "--kernel 缺少参数"; exit 1; }; DEFAULT_KERNEL="$2"; shift 2 ;;
+            *) log_error "未知安装参数: $1"; usage; exit 1 ;;
+        esac
+    done
+    validate_url "$PANEL_URL"
+    [ -n "$PANEL_TOKEN" ] || { log_error "Token 不能为空"; exit 1; }
+    validate_node_id "$DEFAULT_NODE_ID"
+    validate_kernel "$DEFAULT_KERNEL"
+}
+
+install_node() {
+    require_root
+    require_base_commands
+    if [ "$#" -gt 0 ]; then
+        parse_install_args "$@"
+        save_config
+    else
+        prepare_settings
+    fi
+    log_step "安装 Xboard-Node"
+    run_official_installer install "$PANEL_URL" "$PANEL_TOKEN" "$DEFAULT_NODE_ID" "$DEFAULT_KERNEL"
+    log_info "安装完成"
+    log_info "可运行 xbnode status 查看状态"
+}
+add_node() {
+    require_root
+    require_base_commands
+    load_config
+    [ -x /usr/local/bin/xbctl ] || { log_error "尚未安装 Xboard-Node，请先运行 xbnode install"; exit 1; }
+    PANEL_URL=$(prompt_value "Xboard 面板地址" "${PANEL_URL:-}")
+    validate_url "$PANEL_URL"
+    PANEL_TOKEN=$(prompt_secret "节点通信 Token" "${PANEL_TOKEN:-}")
+    [ -n "$PANEL_TOKEN" ] || { log_error "Token 不能为空"; exit 1; }
+    local node_id
+    node_id=$(prompt_value "要添加的节点 ID" "")
+    validate_node_id "$node_id"
+    /usr/local/bin/xbctl bind add-node --panel "$PANEL_URL" --token "$PANEL_TOKEN" --node-id "$node_id"
+    DEFAULT_NODE_ID="$node_id"
+    save_config
+    log_info "节点已添加"
+}
+
+service_action() {
+    require_root
+    require_command systemctl
+    case "$1" in
+        status) systemctl status xboard-node.service --no-pager || true ;;
+        logs) require_command journalctl; journalctl -u xboard-node.service -n 100 -f ;;
+        start) systemctl start xboard-node.service; log_info "服务已启动" ;;
+        stop) systemctl stop xboard-node.service; log_info "服务已停止" ;;
+        restart) systemctl restart xboard-node.service; log_info "服务已重启" ;;
+        list)
+            if [ -x /usr/local/bin/xbctl ]; then /usr/local/bin/xbctl list; else log_error "尚未安装 Xboard-Node"; return 1; fi
+            ;;
+    esac
+}
+
+update_node() {
+    require_root
+    require_base_commands
+    load_config
+    [ -n "${PANEL_URL:-}" ] || { log_error "没有保存的配置，请先运行 xbnode install"; exit 1; }
+    run_official_installer upgrade "$PANEL_URL" "$PANEL_TOKEN" "${DEFAULT_NODE_ID:-1}" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL}"
+    log_info "升级完成"
+}
+
+show_config_hint() {
+    load_config
+    echo "配置目录: $CONFIG_DIR"
+    echo "配置文件: $CONFIG_FILE"
+    echo "面板地址: ${PANEL_URL:-未设置}"
+    echo "默认节点: ${DEFAULT_NODE_ID:-未设置}"
+    echo "默认内核: ${DEFAULT_KERNEL:-$DEFAULT_KERNEL}"
+    echo "Token: ${PANEL_TOKEN:+已保存}"
+}
+
+uninstall_node() {
+    require_root
+    require_base_commands
+    local purge=0 answer
+    if [ "${1:-}" = "--purge" ]; then purge=1; fi
+    read -r -p "确认卸载 Xboard-Node？[y/N]: " answer
+    [[ "$answer" =~ ^[Yy]$ ]] || { log_info "已取消"; return 0; }
+    if [ -x /usr/local/bin/xboard-node ] || [ -f /etc/systemd/system/xboard-node.service ]; then
+        local installer
+        installer=$(mktemp)
+        trap 'rm -f "$installer"' RETURN
+        fetch_installer "$installer"
+if [ "$purge" -eq 1 ]; then
+            bash "$installer" uninstall --purge --yes
+        else
+            bash "$installer" uninstall --yes
+        fi
+        rm -f "$installer"
+        trap - RETURN
+    else
+        log_warn "未检测到 Xboard-Node 安装"
+    fi
+    if [ "$purge" -eq 1 ]; then rm -rf "$CONFIG_DIR"; fi
+    log_info "卸载完成"
+}
+
+menu() {
+    while true; do
+        echo
+        printf '%b%s%b\n' "$BOLD" "xbnode 管理菜单" "$NC"
+        echo "1) 安装或重新配置节点"
+        echo "2) 添加节点"
+        echo "3) 查看节点列表"
+        echo "4) 查看状态"
+        echo "5) 查看日志"
+        echo "6) 重启服务"
+        echo "7) 升级"
+        echo "8) 卸载"
+        echo "0) 退出"
+        local choice
+        read -r -p "请选择 [0-8]: " choice
+        case "$choice" in
+            1) install_node ;;
+            2) add_node ;;
+            3) service_action list ;;
+            4) service_action status ;;
+            5) service_action logs ;;
+            6) service_action restart ;;
+            7) update_node ;;
+            8) uninstall_node ;;
+            0) exit 0 ;;
+            *) log_warn "无效选择" ;;
+        esac
+    done
+}
+
+main() {
+    local command="${1:-menu}"
+    case "$command" in
+        install) shift; install_node "$@" ;;
+        add-node|add_node) add_node ;;
+        list|status|logs|start|stop|restart) service_action "$command" ;;
+        update|upgrade) update_node ;;
+        config) show_config_hint ;;
+        uninstall) shift; uninstall_node "$@" ;;
+        help|-h|--help) usage ;;
+        menu) menu ;;
+        *) log_error "未知命令: $command"; usage; exit 1 ;;
+    esac
+}
+
+main "$@"
