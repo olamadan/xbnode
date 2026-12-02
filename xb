@@ -8,10 +8,17 @@ readonly APP_NAME="xb"
 readonly INSTALLER_URL="${XB_INSTALLER_URL:-https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh}"
 readonly SCRIPT_URL="${XB_SCRIPT_URL:-https://raw.githubusercontent.com/olamadan/xbnode/main/xb}"
 readonly CONFIG_DIR="/etc/xbnode"
+readonly XB_BIN="/usr/local/bin/xb"
+readonly NODE_DIR="/etc/xboard-node"
+readonly NODE_BIN="/usr/local/bin/xboard-node"
+readonly NODE_CTL="/usr/local/bin/xbctl"
+readonly NODE_CTL_LINK="/usr/bin/xbctl"
+readonly NODE_SERVICE="xboard-node.service"
+readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.1"
+readonly SCRIPT_VERSION="0.3.2"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -44,7 +51,8 @@ xb - V2bX 风格的 Xboard-Node 管理器
   xb ports                   管理防火墙端口和 Hy2 跳跃
   xb config                  查看当前配置提示
   xb uninstall               卸载并保留配置
-  xb uninstall --purge       卸载并删除本工具配置
+  xb uninstall --purge       卸载并删除节点及 xb 配置
+  xb uninstall --all         完整卸载，包含 xb 命令
   xb help                    显示帮助
 
 非交互安装示例:
@@ -82,8 +90,6 @@ require_base_commands() {
 
 ensure_config_dir() {
     install -d -m 700 "$CONFIG_DIR"
-    touch "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE"
 }
 
 load_config() {
@@ -98,18 +104,21 @@ load_config() {
 }
 
 save_config() {
-    ensure_config_dir
+    ensure_config_dir || return 1
     local tmp
-    tmp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
-    chmod 600 "$tmp"
-    cat > "$tmp" <<EOF
+    tmp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX") || return 1
+    chmod 600 "$tmp" || { rm -f -- "$tmp"; return 1; }
+    if ! cat > "$tmp" <<EOF
 PANEL_URL=$(shell_quote "$PANEL_URL")
 PANEL_TOKEN=$(shell_quote "$PANEL_TOKEN")
 DEFAULT_NODE_ID=$(shell_quote "${DEFAULT_NODE_ID:-}")
 DEFAULT_KERNEL=$(shell_quote "${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}")
 EOF
-    mv -f "$tmp" "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE"
+    then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$CONFIG_FILE" || { rm -f -- "$tmp"; return 1; }
 }
 
 shell_quote() {
@@ -140,60 +149,72 @@ validate_kernel() {
 }
 
 prompt_value() {
-    local prompt="$1" current="${2:-}" value
-    if [ -n "$current" ]; then
-        read -r -p "$prompt [$current]: " value
-        printf '%s' "${value:-$current}"
-    else
-        read -r -p "$prompt: " value
-        printf '%s' "$value"
-    fi
+    local prompt="$1" current="$2" validator="$3" value
+    while true; do
+        printf '%s' "$prompt" >&2
+        if [[ -n $current ]]; then printf ' [默认 %s]' "$current" >&2; fi
+        printf '（0 返回）: ' >&2
+        IFS= read -r value || return 1
+        [[ $value != 0 ]] || return 1
+        value=${value:-$current}
+        if "$validator" "$value"; then printf '%s' "$value"; return 0; fi
+    done
 }
 
 prompt_secret() {
-    local prompt="$1" current="${2:-}" value
-    if [ -n "$current" ]; then
-        read -r -s -p "$prompt [已保存，直接回车保留]: " value
+    local current="$1" value
+    while true; do
+        printf '节点通信 Token（输入不显示' >&2
+        if [[ -n $current ]]; then printf '，回车保留已保存的 Token' >&2; fi
+        printf '）: ' >&2
+        if ! IFS= read -r -s value; then printf '\n' >&2; return 1; fi
         printf '\n' >&2
-        printf '%s' "${value:-$current}"
-    else
-        read -r -s -p "$prompt: " value
-        printf '\n' >&2
-        printf '%s' "$value"
-    fi
+        value=${value:-$current}
+        if [[ -n $value ]]; then printf '%s' "$value"; return 0; fi
+        log_error 'Token 不能为空。'
+    done
+}
+
+prompt_kernel() {
+    local default=1 choice
+    if [[ $1 == xray ]]; then default=2; fi
+    printf '%s\n' '选择内核' '  1. sing-box' '  2. Xray' '  0. 返回' >&2
+    while true; do
+        printf '请输入数字 [默认 %s]: ' "$default" >&2
+        IFS= read -r choice || return 1
+        case "${choice:-$default}" in
+            1) printf 'singbox'; return 0 ;;
+            2) printf 'xray'; return 0 ;;
+            0) return 1 ;;
+            *) log_warn '请输入 1、2 或 0。' >&2 ;;
+        esac
+    done
 }
 
 prepare_settings() {
     load_config
-    PANEL_URL=$(prompt_value "Xboard 面板地址" "${PANEL_URL:-}")
-    validate_url "$PANEL_URL"
-    PANEL_TOKEN=$(prompt_secret "节点通信 Token" "${PANEL_TOKEN:-}")
-    [ -n "$PANEL_TOKEN" ] || { log_error "Token 不能为空"; return 1; }
-    DEFAULT_NODE_ID=$(prompt_value "节点 ID" "${DEFAULT_NODE_ID:-}")
-    validate_node_id "$DEFAULT_NODE_ID"
-    DEFAULT_KERNEL=$(prompt_value "内核 singbox/xray" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}")
-    validate_kernel "$DEFAULT_KERNEL"
-    save_config
+    DEFAULT_KERNEL=$(prompt_kernel "$DEFAULT_KERNEL") || return 1
+    PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) || return 1
+    DEFAULT_NODE_ID=$(prompt_value '节点 ID' "$DEFAULT_NODE_ID" validate_node_id) || return 1
+    PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN") || return 1
 }
 
 fetch_installer() {
     local dest="$1"
     log_step "获取 Xboard-Node 官方安装器"
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-        "$INSTALLER_URL" -o "$dest"
+        "$INSTALLER_URL" -o "$dest" || return 1
     chmod 700 "$dest"
 }
 
-run_official_installer() {
+run_official_installer() (
     local action="$1" panel="$2" token="$3" node_id="$4" kernel="$5" installer
-    installer=$(mktemp)
-    trap 'rm -f "$installer"' RETURN
-    fetch_installer "$installer"
+    installer=$(mktemp) || return 1
+    trap 'rm -f -- "$installer"' EXIT
+    fetch_installer "$installer" || return 1
     bash "$installer" "$action" --mode node --panel "$panel" --token "$token" \
         --node-id "$node_id" --kernel "$kernel" --yes
-    rm -f "$installer"
-    trap - RETURN
-}
+)
 
 parse_install_args() {
     load_config
@@ -206,9 +227,9 @@ parse_install_args() {
             *) log_error "未知安装参数: $1"; usage; exit 1 ;;
         esac
     done
-    validate_url "$PANEL_URL"
+    validate_url "$PANEL_URL" || return 1
     [ -n "$PANEL_TOKEN" ] || { log_error "Token 不能为空"; exit 1; }
-    validate_node_id "$DEFAULT_NODE_ID"
+    validate_node_id "$DEFAULT_NODE_ID" || return 1
     validate_kernel "$DEFAULT_KERNEL"
 }
 
@@ -216,32 +237,36 @@ install_node() {
     require_root
     require_base_commands
     if [ "$#" -gt 0 ]; then
-        parse_install_args "$@"
-        save_config
-    else
-        prepare_settings
+        parse_install_args "$@" || return 1
+    elif ! prepare_settings; then
+        log_info '已取消安装或重配。'
+        return 1
     fi
-    log_step "安装 Xboard-Node"
-    run_official_installer install "$PANEL_URL" "$PANEL_TOKEN" "$DEFAULT_NODE_ID" "$DEFAULT_KERNEL"
-    log_info "安装完成"
-    log_info "可运行 xb status 查看状态"
+    log_step '安装 Xboard-Node'
+    run_official_installer install "$PANEL_URL" "$PANEL_TOKEN" "$DEFAULT_NODE_ID" "$DEFAULT_KERNEL" || {
+        log_error '安装失败，请查看上方安装器输出。'
+        return 1
+    }
+    save_config || { log_error '节点已安装，但管理配置保存失败。'; return 1; }
+    log_info '安装完成，可运行 xb status 查看状态。'
 }
+
 add_node() {
     require_root
     require_base_commands
     load_config
-    [ -x /usr/local/bin/xbctl ] || { log_error "尚未安装 Xboard-Node，请先运行 xb install"; exit 1; }
-    PANEL_URL=$(prompt_value "Xboard 面板地址" "${PANEL_URL:-}")
-    validate_url "$PANEL_URL"
-    PANEL_TOKEN=$(prompt_secret "节点通信 Token" "${PANEL_TOKEN:-}")
-    [ -n "$PANEL_TOKEN" ] || { log_error "Token 不能为空"; exit 1; }
+    [ -x /usr/local/bin/xbctl ] || { log_error '尚未安装 Xboard-Node，请先运行 xb install。'; return 1; }
     local node_id
-    node_id=$(prompt_value "要添加的节点 ID" "")
-    validate_node_id "$node_id"
-    /usr/local/bin/xbctl bind add-node --panel "$PANEL_URL" --token "$PANEL_TOKEN" --node-id "$node_id"
+    if ! node_id=$(prompt_value '要添加的节点 ID' '' validate_node_id) ||
+        ! PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) ||
+        ! PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN"); then
+        log_info '已取消添加节点。'
+        return 1
+    fi
+    /usr/local/bin/xbctl bind add-node --panel "$PANEL_URL" --token "$PANEL_TOKEN" --node-id "$node_id" || return 1
     DEFAULT_NODE_ID="$node_id"
-    save_config
-    log_info "节点已添加"
+    save_config || { log_error '节点已添加，但管理配置保存失败。'; return 1; }
+    log_info '节点已添加。'
 }
 
 service_action() {
@@ -278,30 +303,72 @@ show_config_hint() {
     echo "Token: ${PANEL_TOKEN:+已保存}"
 }
 
-uninstall_node() {
-    require_root
-    require_base_commands
-    local purge=0 answer
-    if [ "${1:-}" = "--purge" ]; then purge=1; fi
-    read -r -p "确认卸载 Xboard-Node？[y/N]: " answer
-    [[ "$answer" =~ ^[Yy]$ ]] || { log_info "已取消"; return 0; }
-    if [ -x /usr/local/bin/xboard-node ] || [ -f /etc/systemd/system/xboard-node.service ]; then
-        local installer
-        installer=$(mktemp)
-        trap 'rm -f "$installer"' RETURN
-        fetch_installer "$installer"
-if [ "$purge" -eq 1 ]; then
-            bash "$installer" uninstall --purge --yes
-        else
-            bash "$installer" uninstall --yes
-        fi
-        rm -f "$installer"
-        trap - RETURN
-    else
-        log_warn "未检测到 Xboard-Node 安装"
+remove_node_installation() {
+    local fragment
+    fragment=$(systemctl show --property=FragmentPath --value "$NODE_SERVICE") || return 1
+    if [[ -n $fragment && $fragment != "$NODE_UNIT" ]]; then
+        log_error "发现自定义服务路径 $fragment，请先检查该服务。"
+        return 1
     fi
-    if [ "$purge" -eq 1 ]; then rm -rf "$CONFIG_DIR"; fi
-    log_info "卸载完成"
+    if [[ -n $fragment || -e $NODE_UNIT || -L $NODE_UNIT ]]; then
+        systemctl stop "$NODE_SERVICE" || return 1
+    fi
+    if [[ -e $NODE_UNIT || -L $NODE_UNIT ]]; then
+        systemctl disable "$NODE_SERVICE" || return 1
+    fi
+    rm -f -- "$NODE_UNIT" || return 1
+    # Also reload on retry if the previous attempt already removed the unit file.
+    systemctl daemon-reload || return 1
+    rm -f -- "$NODE_BIN" "$NODE_CTL" || return 1
+    if [[ -L $NODE_CTL_LINK && $(readlink -- "$NODE_CTL_LINK") == "$NODE_CTL" ]]; then
+        rm -f -- "$NODE_CTL_LINK" || return 1
+    fi
+}
+
+uninstall_node() {
+    local mode="${1:-}" description
+    case "$mode:$#" in
+        :0) description='卸载节点服务并保留配置' ;;
+        --purge:1) description="卸载节点并删除 $NODE_DIR 和 $CONFIG_DIR" ;;
+        --all:1) description="卸载节点，并删除 $NODE_DIR、$CONFIG_DIR 下的配置、凭据和备份，以及 $XB_BIN" ;;
+        *) log_error '用法为 xb uninstall [--purge 或 --all]。'; return 1 ;;
+    esac
+    require_root
+    require_command systemctl
+    if [[ $mode == --all ]]; then
+        log_info '防火墙规则会保留。如需清理，请先在端口管理里撤销。'
+    fi
+    if ! confirm_action "$description？"; then log_info '已取消卸载。'; return 0; fi
+    remove_node_installation || { log_error '节点卸载未完成，请查看上方错误后重试。'; return 1; }
+    if [[ -n $mode ]]; then
+        rm -rf --one-file-system -- "$NODE_DIR" "$CONFIG_DIR" || {
+            log_error '配置清理未完成，请查看上方错误后重试。'
+            return 1
+        }
+    else
+        rm -f -- "$NODE_DIR/install-meta.json" || return 1
+    fi
+    if [[ $mode == --all ]]; then
+        rm -f -- "$XB_BIN" || { log_error '删除 xb 命令失败，请重试。'; return 1; }
+        log_info 'Xboard-Node 和 xb 已卸载。'
+        exit 0
+    fi
+    log_info 'Xboard-Node 已卸载。'
+}
+
+uninstall_menu() {
+    local choice
+    printf '%s\n' '  1. 卸载节点，保留配置' '  2. 完整卸载节点和 xb' '  0. 返回'
+    while true; do
+        printf '请输入选择 [默认 0 返回]: ' >&2
+        IFS= read -r choice || return 0
+        case "$choice" in
+            1) uninstall_node || :; pause_menu; return 0 ;;
+            2) uninstall_node --all || :; pause_menu; return 0 ;;
+            0|'') return 0 ;;
+            *) log_warn '请输入 1、2 或 0。' ;;
+        esac
+    done
 }
 
 show_menu_status() {
@@ -341,7 +408,7 @@ update_script() {
     require_root
     require_command curl
     require_command bash
-    local target="${XB_TARGET:-/usr/local/bin/xb}"
+    local target="${XB_TARGET:-$XB_BIN}"
     local tmp
     tmp=$(mktemp)
     trap 'rm -f "$tmp"' RETURN
@@ -394,7 +461,8 @@ firewall_detect() {
 port_input() {
     local prompt="$1" first last
     while true; do
-        read -r -p "$prompt（回车取消）: " PORT_INPUT || return 1
+        printf '%s（回车取消）: ' "$prompt" >&2
+        IFS= read -r PORT_INPUT || return 1
         [[ -n $PORT_INPUT ]] || return 1
         PORT_INPUT=${PORT_INPUT/:/-}
         if [[ $PORT_INPUT =~ ^([1-9][0-9]{0,4})(-([1-9][0-9]{0,4}))?$ ]]; then
@@ -410,23 +478,45 @@ port_input() {
 }
 
 firewalld_zone() {
-    local zones default zone
-    zones=$(firewall-cmd --get-active-zones) || return 1
+    local active default available zone choice i
+    local -a zones=() listed=()
+    active=$(firewall-cmd --get-active-zones) || return 1
     default=$(firewall-cmd --get-default-zone) || return 1
-    printf '%s\n' '当前活动区域和网卡：' "$zones"
-    read -r -p "入口所在区域 [${default}]（q 取消）: " zone || return 1
-    FW_ZONE=${zone:-$default}
-    [[ $FW_ZONE != q ]] || return 1
-    if [[ ! $FW_ZONE =~ ^[a-zA-Z0-9_-]+$ ]] || ! firewall-cmd --zone="$FW_ZONE" --list-all >/dev/null; then
-        log_error '防火墙区域无效。'
-        return 1
-    fi
+    available=$(firewall-cmd --get-zones) || return 1
+    [[ $default =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    IFS=' ' read -r -a listed <<< "$available"
+    zones=("$default")
+    for zone in "${listed[@]}"; do
+        if [[ $zone != "$default" && $zone =~ ^[a-zA-Z0-9_-]+$ ]]; then zones+=("$zone"); fi
+    done
+    printf '%s\n' '当前活动区域和网卡' "$active" '选择入口区域'
+    for i in "${!zones[@]}"; do printf '  %s. %s\n' "$((i + 1))" "${zones[i]}"; done
+    printf '%s\n' '  0. 返回'
+    while true; do
+        printf '请输入数字 [默认 1]: ' >&2
+        IFS= read -r choice || return 1
+        choice=${choice:-1}
+        [[ $choice != 0 ]] || return 1
+        if [[ $choice =~ ^[1-9][0-9]{0,8}$ ]] && (( choice <= ${#zones[@]} )); then
+            FW_ZONE=${zones[choice - 1]}
+            firewall-cmd --zone="$FW_ZONE" --list-all >/dev/null || return 1
+            return 0
+        fi
+        log_warn '请选择列表中的数字。'
+    done
 }
 
-firewall_confirm() {
+confirm_action() {
     local answer
-    read -r -p "$1 [y/N]: " answer || return 1
-    [[ $answer == [yY] ]]
+    while true; do
+        printf '%s [1 确认，0 取消，默认 0]: ' "$1" >&2
+        IFS= read -r answer || return 1
+        case "$answer" in
+            1|[yY]) return 0 ;;
+            0|''|[nN]) return 1 ;;
+            *) log_warn '请输入 1 或 0。' ;;
+        esac
+    done
 }
 
 # Change only the exact entry, and restore the runtime state if saving fails.
@@ -459,19 +549,24 @@ firewall_port() {
         log_warn '此模式只管理 Hy2 跳跃。放行端口请使用服务器现有的防火墙配置。'
         return 1
     fi
-    read -r -p '协议 [1=TCP，2=UDP，回车取消]: ' protocol || return 1
-    case "$protocol" in
-        1) protocol=tcp ;; 2) protocol=udp ;; '') return 0 ;;
-        *) log_warn '请选择 1 或 2。'; return 1 ;;
-    esac
+    while true; do
+        printf '协议 [1 TCP，2 UDP，0 返回，默认 1]: ' >&2
+        IFS= read -r protocol || return 1
+        case "${protocol:-1}" in
+            1) protocol=tcp; break ;;
+            2) protocol=udp; break ;;
+            0) return 0 ;;
+            *) log_warn '请输入 1、2 或 0。' ;;
+        esac
+    done
     port_input '端口或范围' || return 0
     ports=$PORT_INPUT
     if [[ $FIREWALL == firewalld ]]; then
         firewalld_zone || return 1
-        firewall_confirm "确认在 ${FW_ZONE} 区域${label} ${ports}/${protocol}（所有来源）？" || return 0
+        confirm_action "确认在 ${FW_ZONE} 区域${label} ${ports}/${protocol}（所有来源）？" || return 0
         firewalld_change "$action" port "$ports/$protocol" || return 1
     else
-        firewall_confirm "确认用 UFW ${label} ${ports}/${protocol}（所有来源）？" || return 0
+        confirm_action "确认用 UFW ${label} ${ports}/${protocol}（所有来源）？" || return 0
         if [[ $action == add ]]; then
             ufw allow "${ports/-/:}/$protocol" || return 1
         else
@@ -512,7 +607,7 @@ iptables_hop() (
         printf '%s\n' '现有 IPv4 NAT 入站规则，请确认跳跃范围未被占用。'
         iptables "${nat[@]}" -S PREROUTING || return 1
     fi
-    firewall_confirm "确认${label} IPv4 UDP ${range} → 本机 $listener（所有入口，仅当前运行规则）？" || return 0
+    confirm_action "确认${label} IPv4 UDP ${range} → 本机 $listener（所有入口，仅当前运行规则）？" || return 0
 
     # Lock the check and update together across concurrent xb sessions.
     exec {lock_fd}>/run/lock/xb-iptables.lock || return 1
@@ -545,7 +640,7 @@ firewall_hop() {
     port_input 'Hy2 实际 UDP 监听端口' || return 0
     listener=$PORT_INPUT
     if [[ $listener == *-* ]]; then log_error '监听端口必须是单个端口。'; return 1; fi
-    port_input '公网 UDP 跳跃范围（例如 20000-20020）' || return 0
+    port_input '手动填写公网 UDP 跳跃范围（如 50000-51000 或 50000:51000）' || return 0
     range=$PORT_INPUT
     if [[ $range != *-* ]]; then log_error '请填写至少包含两个端口的范围。'; return 1; fi
     if [[ $FIREWALL != firewalld ]]; then
@@ -562,7 +657,7 @@ firewall_hop() {
     rule="port=$range:proto=udp:toport=$listener"
     if [[ $action == add ]]; then firewalld_hop_conflicts "$first" "$last" "$rule" || return 1; fi
     log_info '请确认此范围没有被其他服务使用。'
-    firewall_confirm "确认${label} ${FW_ZONE} 区域 IPv4 UDP ${range} → 本机 ${listener}？" || return 0
+    confirm_action "确认${label} ${FW_ZONE} 区域 IPv4 UDP ${range} → 本机 ${listener}？" || return 0
     firewalld_change "$action" forward-port "$rule" || return 1
     log_info '跳跃规则操作完成。请同步 Xboard 节点对外端口范围并刷新客户端订阅。'
 }
@@ -600,28 +695,27 @@ ports_menu() (
             printf '%s\n' '  当前缺少 iptables，菜单仅支持端口放行。'
         fi
         printf '%s\n' '  0. 返回'
-        read -r -p '请输入选择: ' choice || return 0
+        printf '请输入选择 [默认 0 返回]: ' >&2
+        IFS= read -r choice || return 0
         case "$choice" in
             1) firewall_show || log_warn '查看规则失败。' ;;
             2) firewall_port add || log_warn '未完成端口操作。' ;;
             3) firewall_port remove || log_warn '未完成端口操作。' ;;
             4) firewall_hop add || log_warn '未完成跳跃操作。' ;;
             5) firewall_hop remove || log_warn '未完成跳跃操作。' ;;
-            0) return 0 ;;
+            0|'') return 0 ;;
             *) log_warn '请选择菜单中的数字。' ;;
         esac
     done
 )
 
 menu() {
+    local choice
     while true; do
-        clear 2>/dev/null || true
         printf '%b\n' "${CYAN}============================================================${NC}"
         printf '%b xb  Xboard-Node 后端管理脚本%b\n' "$BOLD" "$NC"
         printf '%b\n' "${CYAN}============================================================${NC}"
-        echo "  0. 修改配置并安装/重配置节点"
-        echo "------------------------------------------------------------"
-        echo "  1. 安装 Xboard-Node"
+        echo "  1. 安装或重配 Xboard-Node"
         echo "  2. 更新 Xboard-Node"
         echo "  3. 卸载 Xboard-Node"
         echo "------------------------------------------------------------"
@@ -640,16 +734,16 @@ menu() {
         echo "  15. 从 GitHub 更新管理脚本"
         echo "  16. 端口管理"
         echo "------------------------------------------------------------"
-        echo "  20. 退出"
+        echo "  0. 退出"
         echo
         show_menu_status
         echo
-        read -r -p "请输入选择 [0-20]: " choice || return 0
+        printf '请输入选择 [默认 0 退出]: ' >&2
+        IFS= read -r choice || return 0
         case "$choice" in
-            0) install_node; pause_menu ;;
-            1) install_node; pause_menu ;;
+            1) ( install_node ) || :; pause_menu ;;
             2) update_node; pause_menu ;;
-            3) uninstall_node; pause_menu ;;
+            3) uninstall_menu ;;
             4) manage_service start; pause_menu ;;
             5) manage_service stop; pause_menu ;;
             6) manage_service restart; pause_menu ;;
@@ -658,13 +752,13 @@ menu() {
             9) manage_service enable; pause_menu ;;
             10) manage_service disable; pause_menu ;;
             11) manage_service list; pause_menu ;;
-            12) add_node; pause_menu ;;
+            12) ( add_node ) || :; pause_menu ;;
             13) show_config_hint; pause_menu ;;
             14) show_version; pause_menu ;;
             15) update_script; pause_menu ;;
             16) ports_menu || pause_menu ;;
-            20) exit 0 ;;
-            *) log_warn "请输入正确的数字 [0-20]"; pause_menu ;;
+            0|20|'') return 0 ;;
+            *) log_warn "请选择菜单中的数字。" ;;
         esac
     done
 }

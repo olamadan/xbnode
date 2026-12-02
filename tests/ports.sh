@@ -15,6 +15,7 @@ firewall-cmd() {
     case "$*" in
         --state) return "${mock_state:-1}" ;;
         --get-default-zone) printf 'public\n' ;;
+        --get-zones) printf 'internal public\n' ;;
         *--list-forward-ports) printf '%s\n' "${mock_existing:-}" ;;
         *--query-*) return "${mock_query:-1}" ;;
         '--permanent '*--add-forward-port=*) return "${mock_persist_rc:-0}" ;;
@@ -76,4 +77,12 @@ if grep -q -- ' -A ' "$log"; then exit 1; fi
 mock_lock_status=1 ports_menu <<< $'4\n50000\n50000-51000\ny\n0'
 if grep -q -- ' -C ' "$log"; then exit 1; fi
 if mock_add_status=1 FIREWALL=iptables firewall_hop add <<< $'50000\n50000:51000\ny'; then exit 1; fi
+: > "$log"
+ports_menu <<< $'4\n47999\n48000:48251\n\n0'
+if grep -q -- ' -A ' "$log"; then exit 1; fi
+ports_menu <<< $'4\n47999\n48000:48251\n1\n0'
+grep -Fxq -- '-w 5 -t nat -A PREROUTING -p udp --dport 48000:48251 -j REDIRECT --to-ports 47999' "$log"
+: > "$log"
+mock_state=0 ports_menu <<< $'4\n47999\n48000-48251\n2\n1\n0'
+grep -Fxq -- '--zone=internal --add-forward-port=port=48000-48251:proto=udp:toport=47999' "$log"
 printf '端口管理模拟测试通过\n'

@@ -17,7 +17,9 @@ curl -fsSL https://raw.githubusercontent.com/olamadan/xbnode/main/install.sh | s
 - Xboard 面板地址
 - 节点通信 Token
 - 节点 ID
-- 内核，默认使用 sing-box
+- 内核选择 `1`（sing-box）或 `2`（Xray）。首次直接回车使用 sing-box，重配时回车保留已保存的内核。
+
+重配时直接回车可保留已保存的面板地址、节点 ID 和 Token。主菜单 `0` 退出，端口菜单 `0` 返回。卸载和防火墙变更输入 `1` 确认，回车取消。Hy2 监听端口和跳跃范围由你手动填写，回车取消当前设置。
 
 也可以直接使用非交互模式：
 
@@ -54,8 +56,13 @@ xb update              # 升级 Xboard-Node
 xb update-script       # 从 GitHub 更新 xb 管理脚本
 xb config              # 查看保存的配置提示
 xb uninstall          # 卸载并保留配置
-xb uninstall --purge  # 卸载并删除本工具配置
+xb uninstall --purge  # 删除节点及 xb 配置
+xb uninstall --all    # 完整卸载节点、配置和 xb 命令
 ```
+
+## 完整卸载
+
+在主菜单选 `3`，再选 `2`，或运行 `sudo xb uninstall --all`。输入 `1` 才执行。此操作删除节点服务、自启、节点程序、`xbctl`、本机配置、凭据和备份，以及 `xb` 命令。若在 `xb ports` 中添加过跳跃或放行规则，请先在同一菜单撤销相应规则。
 
 ## 端口管理
 
