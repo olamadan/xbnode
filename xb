@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.7"
+readonly SCRIPT_VERSION="0.3.8"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -699,13 +699,14 @@ firewalld_zone() {
 }
 
 confirm_action() {
-    local answer
+    local answer default="${2:-0}" hint='1 确认，0 取消，默认 0'
+    if [[ $default == 1 ]]; then hint='回车/1 确认，0 取消'; fi
     while true; do
-        printf '%s [1 确认，0 取消，默认 0]: ' "$1" >&2
+        printf '%s [%s]: ' "$1" "$hint" >&2
         IFS= read -r answer || return 1
-        case "$answer" in
+        case "${answer:-$default}" in
             1|[yY]) return 0 ;;
-            0|''|[nN]) return 1 ;;
+            0|[nN]) return 1 ;;
             *) log_warn '请输入 1 或 0。' ;;
         esac
     done
@@ -932,6 +933,22 @@ cert_retry_deadline() {
     printf '%s\n' "$deadline"
 }
 
+cert_retry_time() {
+    local deadline="$1" retry_at now beijing remaining
+    if ! retry_at=$(date -d "$deadline" +%s) || ! now=$(date +%s) ||
+        ! beijing=$(TZ=UTC-8 date -d "@$retry_at" '+%Y-%m-%d %H:%M:%S'); then
+        printf '%s' "$deadline"
+        return
+    fi
+    remaining=$((retry_at - now))
+    printf '%s（北京时间）' "$beijing"
+    if (( remaining > 0 )); then
+        printf '，还需 %d 分 %02d 秒' "$((remaining / 60))" "$((remaining % 60))"
+    else
+        printf '，该时间已到'
+    fi
+}
+
 cert_nginx_owns_listeners() {
     local line found name
     while IFS= read -r line; do
@@ -962,7 +979,7 @@ cert_http_retry() (
         return 1
     fi
     if deadline=$(cert_retry_deadline <<< "$logs") && retry_at=$(date -d "$deadline" +%s) && now=$(date +%s) && (( retry_at > now )); then
-        log_warn "Let’s Encrypt 限流中，最早可在 $deadline（UTC 时间）之后再试。"
+        log_warn "Let’s Encrypt 限流中，最早重试时间为 $(cert_retry_time "$deadline")。"
         return 1
     fi
     listeners=$(ss -H -l -n -p -t 'sport = :80') || { log_error '无法检查 TCP 80。'; return 1; }
@@ -974,9 +991,9 @@ cert_http_retry() (
             return 1
         fi
         log_warn '停止 Nginx 会中断这台机器上的所有 Nginx 网站（含 HTTPS）。成功后 Nginx 保持停止，开机自启设置照旧。'
-        confirm_action '确认停止 Nginx 并重启 Xboard-Node 尝试签发？' || return 0
+        confirm_action '确认停止 Nginx 并重启 Xboard-Node 尝试签发？' 1 || return 0
     else
-        confirm_action 'TCP 80 当前空闲，确认重启 Xboard-Node 尝试签发？' || return 0
+        confirm_action 'TCP 80 当前空闲，确认重启 Xboard-Node 尝试签发？' 1 || return 0
     fi
 
     # Restore the web service unless this invocation reports a usable certificate.
@@ -1010,7 +1027,7 @@ cert_http_retry() (
     for ((attempts=0; attempts<15; attempts++)); do
         logs=$(journalctl -u "$NODE_SERVICE" -b --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation") || return 1
         if deadline=$(cert_retry_deadline <<< "$logs"); then
-            log_warn "Let’s Encrypt 限流，日志给出的最早重试时间为 $deadline。"
+            log_warn "Let’s Encrypt 限流，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
             return 1
         fi
         if [[ $logs == *'failed to apply runtime cert config'* || $logs == *'failed to start kernel'* ]]; then
@@ -1056,7 +1073,7 @@ doctor_logs() {
         esac
     done <<< "$logs"
     if deadline=$(cert_retry_deadline <<< "$logs"); then
-        log_warn "发现 Let’s Encrypt 限流记录，日志给出的最早重试时间为 $deadline。"
+        log_warn "发现 Let’s Encrypt 限流记录，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
     fi
     case "$acme" in
         http_response)

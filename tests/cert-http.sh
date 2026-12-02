@@ -8,6 +8,10 @@ require_root() { :; }
 ensure_config_dir() { mkdir -p "$CONFIG_DIR"; }
 flock() { return "${mock_lock:-0}"; }
 sleep() { :; }
+date() {
+    if [[ $* == +%s ]]; then command date -d '2026-12-02 22:20:00 UTC' +%s;
+    else command date "$@"; fi
+}
 mkdir -p "$NODE_DIR"
 printf 'fixture\n' > "$NODE_CONFIG"
 fixture_invocation=0123456789abcdef0123456789abcdef
@@ -36,17 +40,22 @@ journalctl() {
     fi
 }
 : > "$tmp/actions"
-cert_http_retry > "$tmp/screen" 2>&1 <<< ''
+cert_http_retry > "$tmp/screen" 2>&1 <<< 0
+[[ ! -s $tmp/actions ]]
+cert_http_retry > "$tmp/screen" 2>&1 </dev/null
 [[ ! -s $tmp/actions ]]
 if mock_owner=apache2 cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
 [[ ! -s $tmp/actions ]]
 if mock_lock=1 cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
 [[ ! -s $tmp/actions ]]
-mock_limit='HTTP 429 urn:ietf:params:acme:error:rateLimited, retry after 2099-12-03 21:58:33 UTC'
+mock_limit='HTTP 429 urn:ietf:params:acme:error:rateLimited, retry after 2026-12-02 22:22:39 UTC'
 if mock_recent_logs=$mock_limit cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
-[[ ! -s $tmp/actions && $(cat "$tmp/screen") == *'2099-12-03 21:58:33 UTC'* ]]
-report=$(mock_recent_logs=$mock_limit mock_logs=$mock_limit doctor_logs)
-[[ $report == *'发现 Let’s Encrypt 限流记录'* ]]
+[[ ! -s $tmp/actions && $(cat "$tmp/screen") == *'2026-12-03 06:22:39（北京时间），还需 2 分 39 秒'* ]]
+report=$(mock_recent_logs=$mock_limit doctor_logs)
+[[ $report == *'发现 Let’s Encrypt 限流记录'*'06:22:39（北京时间）'* ]]
+if mock_current_logs=$mock_limit cert_http_retry > "$tmp/screen" 2>&1 <<< ''; then exit 1; fi
+[[ ! -f $tmp/stopped && $(cat "$tmp/actions") == $'stop nginx\nrestart node\nstart nginx' ]]
+[[ $(cat "$tmp/screen") == *'还需 2 分 39 秒'* ]]
 # Failed restart and missing confirmation must both restore Nginx.
 for mock_restart in 1 0; do
     : > "$tmp/actions"
@@ -54,9 +63,9 @@ for mock_restart in 1 0; do
     [[ ! -f $tmp/stopped && $(cat "$tmp/actions") == $'stop nginx\nrestart node\nstart nginx' ]]
 done
 : > "$tmp/actions"
-mock_current_logs=$'cert: material updated, has_cert=true\nINFO [hysteria2:21564] started, 5 users' cert_http_retry > "$tmp/screen" 2>&1 <<< 1
+mock_current_logs=$'cert: material updated, has_cert=true\nINFO [hysteria2:21564] started, 5 users' cert_http_retry > "$tmp/screen" 2>&1 <<< ''
 [[ -f $tmp/stopped && $(cat "$tmp/actions") == $'stop nginx\nrestart node' ]]
 : > "$tmp/actions"
-mock_owner=free mock_current_logs=$'certificate obtained successfully\nINFO [hysteria2:21564] started, 5 users' cert_http_retry > "$tmp/screen" 2>&1 <<< 1
+mock_owner=free mock_recent_logs="${mock_limit/22:22:39/22:19:59}" mock_current_logs=$'certificate obtained successfully\nINFO [hysteria2:21564] started, 5 users' cert_http_retry > "$tmp/screen" 2>&1 <<< ''
 [[ $(cat "$tmp/actions") == 'restart node' ]]
 printf 'HTTP 证书重试模拟测试通过\n'
