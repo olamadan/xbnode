@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# xbnode - V2bX 风格的 Xboard-Node 管理器
+# xb - V2bX 风格的 Xboard-Node 管理器
 # 复用 Xboard-Node 官方安装器和 xbctl，不修改节点核心逻辑。
 
-readonly APP_NAME="xbnode"
+readonly APP_NAME="xb"
 readonly INSTALLER_URL="https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh"
 readonly CONFIG_DIR="/etc/xbnode"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
@@ -25,26 +25,26 @@ log_step()  { printf '%b[STEP]%b %b%s%b\n' "$CYAN" "$NC" "$BOLD" "$*" "$NC"; }
 
 usage() {
     cat <<'EOF'
-xbnode - V2bX 风格的 Xboard-Node 管理器
+xb - V2bX 风格的 Xboard-Node 管理器
 
 用法:
-  xbnode                         进入交互菜单
-  xbnode install                 配置并安装一个节点实例
-  xbnode add-node                给现有实例添加节点
-  xbnode list                    列出已绑定的节点
-  xbnode status                  查看服务状态
-  xbnode logs                    查看实时日志
-  xbnode restart                 重启服务
-  xbnode stop                    停止服务
-  xbnode start                   启动服务
-  xbnode update                  升级 Xboard-Node
-  xbnode config                  查看当前配置提示
-  xbnode uninstall               卸载并保留配置
-  xbnode uninstall --purge       卸载并删除本工具配置
-  xbnode help                    显示帮助
+  xb                         进入交互菜单
+  xb install                 配置并安装一个节点实例
+  xb add-node                给现有实例添加节点
+  xb list                    列出已绑定的节点
+  xb status                  查看服务状态
+  xb logs                    查看实时日志
+  xb restart                 重启服务
+  xb stop                    停止服务
+  xb start                   启动服务
+  xb update                  升级 Xboard-Node
+  xb config                  查看当前配置提示
+  xb uninstall               卸载并保留配置
+  xb uninstall --purge       卸载并删除本工具配置
+  xb help                    显示帮助
 
 非交互安装示例:
-  sudo xbnode install \
+  sudo xb install \
     --panel https://panel.example.com \
     --token '你的节点通信Token' \
     --node-id 1 \
@@ -58,7 +58,7 @@ EOF
 
 require_root() {
     if [ "${EUID:-$(id -u)}" -ne 0 ]; then
-        log_error "请使用 root 运行，例如 sudo xbnode install"
+        log_error "请使用 root 运行，例如 sudo xb install"
         exit 1
     fi
 }
@@ -220,13 +220,13 @@ install_node() {
     log_step "安装 Xboard-Node"
     run_official_installer install "$PANEL_URL" "$PANEL_TOKEN" "$DEFAULT_NODE_ID" "$DEFAULT_KERNEL"
     log_info "安装完成"
-    log_info "可运行 xbnode status 查看状态"
+    log_info "可运行 xb status 查看状态"
 }
 add_node() {
     require_root
     require_base_commands
     load_config
-    [ -x /usr/local/bin/xbctl ] || { log_error "尚未安装 Xboard-Node，请先运行 xbnode install"; exit 1; }
+    [ -x /usr/local/bin/xbctl ] || { log_error "尚未安装 Xboard-Node，请先运行 xb install"; exit 1; }
     PANEL_URL=$(prompt_value "Xboard 面板地址" "${PANEL_URL:-}")
     validate_url "$PANEL_URL"
     PANEL_TOKEN=$(prompt_secret "节点通信 Token" "${PANEL_TOKEN:-}")
@@ -259,7 +259,7 @@ update_node() {
     require_root
     require_base_commands
     load_config
-    [ -n "${PANEL_URL:-}" ] || { log_error "没有保存的配置，请先运行 xbnode install"; exit 1; }
+    [ -n "${PANEL_URL:-}" ] || { log_error "没有保存的配置，请先运行 xb install"; exit 1; }
     run_official_installer upgrade "$PANEL_URL" "$PANEL_TOKEN" "${DEFAULT_NODE_ID:-1}" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL}"
     log_info "升级完成"
 }
@@ -303,7 +303,7 @@ if [ "$purge" -eq 1 ]; then
 menu() {
     while true; do
         echo
-        printf '%b%s%b\n' "$BOLD" "xbnode 管理菜单" "$NC"
+        printf '%b%s%b\n' "$BOLD" "xb 管理菜单" "$NC"
         echo "1) 安装或重新配置节点"
         echo "2) 添加节点"
         echo "3) 查看节点列表"

@@ -1,4 +1,4 @@
-# xbnode
+# xb
 
 一个接近 V2bX 使用体验的 Xboard-Node 管理脚本。
 
@@ -6,13 +6,13 @@
 
 ## 一键安装
 
-发布到 GitHub 后，把 `install.sh` 中的 `SCRIPT_URL` 改成仓库里 `xbnode` 文件的 Raw 地址，然后在 Linux 节点服务器上执行：
+发布到 GitHub 后，把 `install.sh` 中的 `SCRIPT_URL` 改成仓库里 `xb` 文件的 Raw 地址，然后在 Linux 节点服务器上执行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/olamadan/xbnode/main/install.sh | sudo bash
 ```
 
-脚本会安装 `/usr/local/bin/xbnode` 并进入菜单。首次安装选择“安装或重新配置节点”，填写：
+脚本会安装 `/usr/local/bin/xb` 并进入菜单。首次安装选择“安装或重新配置节点”，填写：
 
 - Xboard 面板地址
 - 节点通信 Token
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/olamadan/xbnode/main/install.sh | s
 也可以直接使用非交互模式：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/你的用户名/xbnode/main/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/olamadan/xbnode/main/install.sh | \
   sudo bash -s -- install \
   --panel https://panel.example.com \
   --token '你的节点通信Token' \
@@ -41,19 +41,19 @@ Token 文件权限为 `600`。脚本不会把 Token 写入终端日志。
 ## 命令
 
 ```bash
-xbnode                    # 进入菜单
-xbnode install            # 安装或重新配置
-xbnode add-node           # 添加节点
-xbnode list               # 查看节点列表
-xbnode status             # 查看服务状态
-xbnode logs               # 查看实时日志
-xbnode start              # 启动服务
-xbnode stop               # 停止服务
-xbnode restart            # 重启服务
-xbnode update             # 升级 Xboard-Node
-xbnode config             # 查看保存的配置提示
-xbnode uninstall          # 卸载并保留配置
-xbnode uninstall --purge  # 卸载并删除本工具配置
+xb                       # 进入菜单
+xb install            # 安装或重新配置
+xb add-node           # 添加节点
+xb list               # 查看节点列表
+xb status             # 查看服务状态
+xb logs               # 查看实时日志
+xb start              # 启动服务
+xb stop               # 停止服务
+xb restart            # 重启服务
+xb update             # 升级 Xboard-Node
+xb config             # 查看保存的配置提示
+xb uninstall          # 卸载并保留配置
+xb uninstall --purge  # 卸载并删除本工具配置
 ```
 
 ## 证书说明

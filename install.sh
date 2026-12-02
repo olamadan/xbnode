@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# 发布到 GitHub 后，将此地址改成仓库中的 xbnode 文件地址。
-readonly SCRIPT_URL="https://raw.githubusercontent.com/你的用户名/xbnode/main/xbnode"
-readonly TARGET="/usr/local/bin/xbnode"
+# 发布到 GitHub 后，将此地址改成仓库中的 xb 文件地址。
+readonly SCRIPT_URL="https://raw.githubusercontent.com/olamadan/xbnode/main/xb"
+readonly TARGET="/usr/local/bin/xb"
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     echo "请使用 root 运行，例如: curl -fsSL <此脚本地址> | sudo bash" >&2
