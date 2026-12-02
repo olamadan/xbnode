@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.8"
+readonly SCRIPT_VERSION="0.3.9"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -963,6 +963,14 @@ cert_nginx_owns_listeners() {
     done <<< "$1"
 }
 
+cert_pause_node() {
+    if systemctl stop "$NODE_SERVICE"; then
+        log_info '已暂停 Xboard-Node 自动重试。排除错误或等到重试时间后，再选菜单 18 启动。'
+    else
+        log_error '暂停 Xboard-Node 失败，请用菜单 5 停止服务。'
+    fi
+}
+
 cert_http_retry() (
     require_root
     local command_name listeners logs deadline retry_at now invocation attempts lock_fd restore_nginx=0
@@ -980,10 +988,12 @@ cert_http_retry() (
     fi
     if deadline=$(cert_retry_deadline <<< "$logs") && retry_at=$(date -d "$deadline" +%s) && now=$(date +%s) && (( retry_at > now )); then
         log_warn "Let’s Encrypt 限流中，最早重试时间为 $(cert_retry_time "$deadline")。"
+        log_info '如果服务正在反复退出重启，可先用菜单 5 停止，到时间后再选 18。'
         return 1
     fi
     listeners=$(ss -H -l -n -p -t 'sport = :80') || { log_error '无法检查 TCP 80。'; return 1; }
     log_info '请确认节点使用 HTTP 证书模式，证书域名解析到本机，公网 TCP 80 已放行。'
+    log_warn '若本次启动明确报证书限流、证书错误或内核启动错误，将停止整个 Xboard-Node 服务，包括此服务中的其他节点。'
     if [[ -n $listeners ]]; then
         printf '%s\n' "$listeners"
         if ! cert_nginx_owns_listeners "$listeners" || ! systemctl is-active --quiet nginx.service; then
@@ -1028,10 +1038,12 @@ cert_http_retry() (
         logs=$(journalctl -u "$NODE_SERVICE" -b --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation") || return 1
         if deadline=$(cert_retry_deadline <<< "$logs"); then
             log_warn "Let’s Encrypt 限流，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
+            cert_pause_node
             return 1
         fi
         if [[ $logs == *'failed to apply runtime cert config'* || $logs == *'failed to start kernel'* ]]; then
             log_error '本次启动仍有证书或内核错误，请用 xb logs 查看。'
+            cert_pause_node
             return 1
         fi
         if [[ ( $logs == *'certificate obtained successfully'* || $logs == *'cert: material updated, has_cert=true'* ) &&

@@ -19,7 +19,10 @@ systemctl() {
     case "$1" in
         is-active) return 0 ;;
         show) printf '%s\n' "$fixture_invocation" ;;
-        stop) printf 'stop nginx\n' >> "$tmp/actions"; touch "$tmp/stopped" ;;
+        stop)
+            if [[ $2 == "$NODE_SERVICE" ]]; then printf 'stop node\n' >> "$tmp/actions";
+            else printf 'stop nginx\n' >> "$tmp/actions"; touch "$tmp/stopped"; fi
+            ;;
         start) printf 'start nginx\n' >> "$tmp/actions"; rm -f "$tmp/stopped" ;;
         restart) printf 'restart node\n' >> "$tmp/actions"; return "${mock_restart:-0}" ;;
         *) return 1 ;;
@@ -53,9 +56,12 @@ if mock_recent_logs=$mock_limit cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then
 [[ ! -s $tmp/actions && $(cat "$tmp/screen") == *'2026-12-03 06:22:39（北京时间），还需 2 分 39 秒'* ]]
 report=$(mock_recent_logs=$mock_limit doctor_logs)
 [[ $report == *'发现 Let’s Encrypt 限流记录'*'06:22:39（北京时间）'* ]]
-if mock_current_logs=$mock_limit cert_http_retry > "$tmp/screen" 2>&1 <<< ''; then exit 1; fi
-[[ ! -f $tmp/stopped && $(cat "$tmp/actions") == $'stop nginx\nrestart node\nstart nginx' ]]
-[[ $(cat "$tmp/screen") == *'还需 2 分 39 秒'* ]]
+for cert_error in "$mock_limit" 'ERROR failed to apply runtime cert config'; do
+    : > "$tmp/actions"
+    if mock_current_logs=$cert_error cert_http_retry > "$tmp/screen" 2>&1 <<< ''; then exit 1; fi
+    [[ ! -f $tmp/stopped && $(cat "$tmp/actions") == $'stop nginx\nrestart node\nstop node\nstart nginx' ]]
+    [[ $(cat "$tmp/screen") == *'已暂停 Xboard-Node 自动重试'* ]]
+done
 # Failed restart and missing confirmation must both restore Nginx.
 for mock_restart in 1 0; do
     : > "$tmp/actions"
