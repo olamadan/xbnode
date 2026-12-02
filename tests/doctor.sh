@@ -40,7 +40,7 @@ report=$(mock_journal_failed=1 node_doctor 2>&1 </dev/null)
 [[ $report == *'无法读取日志'* ]]
 # Exercise the same menu numbers on both the installer and diagnostics.
 for node_type in {1..13}; do
-    selected_kernel=$(prompt_kernel singbox 2>/dev/null <<< $'3\n'"$node_type")
+    selected_kernel=$(prompt_protocol_kernel "$node_type" singbox 2>/dev/null <<< '')
     if [[ $node_type == 13 ]]; then
         [[ $selected_kernel == xray ]]
     else
@@ -62,5 +62,5 @@ for node_type in {1..13}; do
     esac
     if [[ $node_type != 1 ]]; then [[ $report != *'启用了 Hy2 跳跃'* ]]; fi
 done
-[[ $(prompt_kernel xray 2>/dev/null <<< $'3\n0\n') == xray ]]
+[[ $(prompt_protocol_kernel 2 xray 2>/dev/null <<< '') == xray ]]
 printf '节点诊断模拟测试通过\n'

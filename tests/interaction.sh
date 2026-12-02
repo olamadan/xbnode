@@ -8,38 +8,69 @@ source <(sed -e '$d' -e 's@"/etc/@"$tmp/etc/@g' -e 's@"/usr/@"$tmp/usr/@g' xb)
 require_root() { :; }
 require_base_commands() { :; }
 if [[ $OSTYPE == msys* || -n ${MSYSTEM:-} ]]; then
-    # MSYS cannot apply POSIX modes to temporary Windows files.
     ensure_config_dir() { mkdir -p -- "$CONFIG_DIR"; }
-    chmod() { [[ $1 == 600 && $2 == "$CONFIG_FILE".tmp.* ]]; }
 fi
 show_menu_status() { :; }
+require_command() { :; }
+flock() { return "${mock_node_lock_status:-0}"; }
+systemctl() { return 1; }
 run_official_installer() {
-    printf '%s|%s|%s|%s\n' "$1" "$2" "$4" "$5" >> "$tmp/installs"
-    return "${mock_install_status:-0}"
+    if [[ $1 == upgrade ]]; then
+        printf 'upgrade\n' >> "$tmp/upgrades"
+        return "${mock_install_status:-0}"
+    fi
+    printf '%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$4" "$5" "$6" "$7" >> "$tmp/installs"
+    [[ ${mock_install_status:-0} == 0 ]] || return 1
+    mkdir -p "$NODE_DIR" "$(dirname "$NODE_UNIT")"
+    printf 'fixture config\n' > "$NODE_CONFIG"
+    touch "$NODE_UNIT"
 }
-
-# First install retries invalid input. The menu selects sing-box on Enter.
-menu > "$tmp/screen" 2>&1 <<< $'1\nwrong\n\ninvalid\nhttps://panel.example.com\n0invalid\n17\nfixture-token\n\n0'
-grep -Fxq 'install|https://panel.example.com|17|singbox' "$tmp/installs"
-if grep -q 'fixture-token' "$tmp/screen"; then exit 1; fi
+curl() {
+    local url="${@: -3:1}" dest="${@: -1}"
+    printf '%s\n' "$url" >> "$tmp/downloads"
+    if [[ $url == */xbctl-linux-* && ${mock_download_failure:-0} == 1 ]]; then return 1; fi
+    cat > "$dest" <<'MOCK'
+#!/usr/bin/env bash
+case "$1" in
+    -v|version) echo fixture ;;
+    *) exit 1 ;;
+esac
+MOCK
+}
+mkdir -p "$(dirname "$NODE_BIN")"
+chmod() {
+    if [[ $1 == 755 ]]; then command chmod +x "$2" 2>/dev/null || [[ -x $2 ]];
+    elif [[ $OSTYPE != msys* && -z ${MSYSTEM:-} ]]; then command chmod "$@";
+    else [[ $1 == 600 && $2 == "$CONFIG_FILE".tmp.* ]]; fi
+}
+# A failed download cannot reach the wizard or leave a partial installation.
+if mock_download_failure=1 install_node > "$tmp/screen" 2>&1 <<< y; then exit 1; fi
+[[ ! -e $NODE_BIN && ! -e $NODE_CTL && ! -e $NODE_CONFIG ]]
+if grep -Fq '是否现在配置' "$tmp/screen"; then exit 1; fi
+: > "$tmp/downloads"
+install_node <<< n > "$tmp/screen" 2>&1
+if update_node >/dev/null 2>&1; then exit 1; fi
+[[ ! -e $tmp/upgrades ]]
+[[ -x $NODE_BIN && -x $NODE_CTL && ! -e $NODE_CONFIG && ! -e $NODE_UNIT && ! -e $tmp/installs ]]
+[[ $(wc -l < "$tmp/downloads") -eq 2 ]]
+if grep -Fq '面板地址' "$tmp/screen"; then exit 1; fi
+install_node <<< $'y\n0' >/dev/null 2>&1
+[[ ! -e $NODE_CONFIG && ! -e $tmp/installs ]]
+if mock_install_status=1 install_node <<< $'y\n13\nhttps://panel.example.org\n33\nnew-token' >/dev/null 2>&1; then exit 1; fi
+[[ ! -e $NODE_CONFIG && ! -e $CONFIG_FILE ]]
+menu > "$tmp/screen" 2>&1 <<< $'1\n\nwrong\n1\ninvalid\nhttps://panel.example.com\n0invalid\n17\nfixture-token\nn\n\n0'
+grep -Fxq 'install|https://panel.example.com|17|singbox|hysteria|reuse-binaries' "$tmp/installs"
+[[ $(wc -l < "$tmp/downloads") -eq 2 ]]
+[[ $(cat "$tmp/screen") == *'程序已安装'*'请选择节点类型'*'Xboard 面板地址'* ]]
+if grep -Fq 'fixture-token' "$tmp/screen"; then exit 1; fi
 load_config
 [[ $DEFAULT_KERNEL == singbox && $PANEL_TOKEN == fixture-token ]]
-
-# Select Xray, then keep all saved values on a subsequent run.
-install_node <<< $'2\n\n\n\n' >/dev/null 2>&1
-install_node <<< $'\n\n\n\n' >/dev/null 2>&1
-[[ $(grep -Fxc 'install|https://panel.example.com|17|xray' "$tmp/installs") == 2 ]]
-cp -- "$CONFIG_FILE" "$tmp/before"
-: > "$tmp/installs"
-if install_node <<< $'0' >/dev/null 2>&1; then exit 1; fi
-if install_node <<< $'1\nhttps://panel.example.org\n33' >/dev/null 2>&1; then exit 1; fi
-[[ ! -s $tmp/installs ]]
-if mock_install_status=1 install_node <<< $'1\nhttps://panel.example.org\n33\nnew-token' >/dev/null 2>&1; then exit 1; fi
-cmp -- "$CONFIG_FILE" "$tmp/before"
+cp "$NODE_CONFIG" "$tmp/before"
+if install_node <<< y >/dev/null 2>&1; then exit 1; fi
+cmp "$NODE_CONFIG" "$tmp/before"
 install_node --panel https://panel.example.net --node-id 99 --kernel singbox --token another-token >/dev/null
 load_config
 [[ $DEFAULT_NODE_ID == 99 && $DEFAULT_KERNEL == singbox ]]
-
 
 # Multi-node menu runs the upstream CLI with the correct flags for each node.
 mkdir -p -- "$(dirname "$NODE_CTL")"
@@ -53,8 +84,8 @@ case "$1" in
         cat "$XB_TEST_DIR/bindings"
         ;;
     bind)
-        [[ $# == 10 && $2 == add-node && $3 == --panel-url && $5 == --token && $7 == --node-id && $9 == --kernel ]]
-        printf '%s|%s|%s\n' "$4" "$8" "${10}" >> "$XB_TEST_DIR/binds"
+        [[ $# == 12 && $2 == add-node && $3 == --panel-url && $5 == --token && $7 == --node-id && $9 == --kernel && ${11} == --node-type ]]
+        printf '%s|%s|%s|%s\n' "$4" "$8" "${10}" "${12}" >> "$XB_TEST_DIR/binds"
         if [[ $8 == 88 ]]; then exit 1; fi
         [[ $6 == another-token || $6 == other-token ]]
         printf 'id-%s  node  %s  node_id=%s  active  ok\n' "$8" "$4" "$8" >> "$XB_TEST_DIR/bindings"
@@ -66,19 +97,27 @@ command chmod +x "$NODE_CTL" 2>/dev/null || [[ -x $NODE_CTL ]]
 flock() { return "${mock_node_lock_status:-0}"; }
 printf 'existing  node  https://PANEL.example.net/  node_id=99  active  ok\n' > "$tmp/bindings"
 cp -- "$CONFIG_FILE" "$tmp/old-config"
-menu > "$tmp/screen" 2>&1 <<< $'12\n\n99\n2\n1\n21\n1\n1\n\n22\n2\n1\nY\n23\n2\n1\nN\n\n0'
-printf '%s\n' 'https://panel.example.net|21|singbox' 'https://panel.example.net|22|xray' 'https://panel.example.net|23|xray' > "$tmp/expected-binds"
+cp -- "$tmp/installs" "$tmp/before-installs"
+install_node <<< y > "$tmp/screen" 2>&1
+grep -Fq '已检测到节点配置' "$tmp/screen"
+cmp "$tmp/installs" "$tmp/before-installs"
+cmp "$NODE_CONFIG" "$tmp/before"
+if mock_install_status=1 update_node >/dev/null 2>&1; then exit 1; fi
+update_node >/dev/null
+[[ $(wc -l < "$tmp/upgrades") -eq 2 ]]
+menu > "$tmp/screen" 2>&1 <<< $'12\n\n13\n99\n1\n1\n21\n1\n\n13\n22\n1\nY\n2\n2\n23\n1\nN\n\n0'
+printf '%s\n' 'https://panel.example.net|21|singbox|hysteria' 'https://panel.example.net|22|xray|vless' 'https://panel.example.net|23|xray|vless' > "$tmp/expected-binds"
 cmp -- "$tmp/expected-binds" "$tmp/binds"
 cmp -- "$tmp/old-config" "$CONFIG_FILE"
 grep -Fq '本次成功添加 3 个节点' "$tmp/screen"
 if grep -Fq 'another-token' "$tmp/screen"; then exit 1; fi
-add_node <<< $'2\nhttps://other.example.net\nother-token\n21\n1\n1\nn' >/dev/null 2>&1
-grep -Fxq 'https://other.example.net|21|singbox' "$tmp/binds"
+add_node <<< $'2\nhttps://other.example.net\nother-token\n1\n21\n1\nn' >/dev/null 2>&1
+grep -Fxq 'https://other.example.net|21|singbox|hysteria' "$tmp/binds"
 cp -- "$tmp/binds" "$tmp/before-binds"
-add_node <<< $'\n24\n1\n0' >/dev/null 2>&1
-if mock_node_lock_status=1 add_node <<< $'\n24\n1\n1' >/dev/null 2>&1; then exit 1; fi
+add_node <<< $'\n1\n24\n0' >/dev/null 2>&1
+if mock_node_lock_status=1 add_node <<< $'\n1\n24\n1' >/dev/null 2>&1; then exit 1; fi
 cmp -- "$tmp/before-binds" "$tmp/binds"
-if add_node <<< $'\n88\n1\n1\ny\n89\n1\n1' >/dev/null 2>&1; then exit 1; fi
+if add_node <<< $'\n1\n88\n1\ny\n1\n89\n1' >/dev/null 2>&1; then exit 1; fi
 if grep -Fq '|89|' "$tmp/binds"; then exit 1; fi
 cmp -- "$tmp/old-config" "$CONFIG_FILE"
 

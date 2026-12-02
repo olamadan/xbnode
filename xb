@@ -10,6 +10,8 @@ readonly SCRIPT_URL="${XB_SCRIPT_URL:-https://raw.githubusercontent.com/olamadan
 readonly CONFIG_DIR="/etc/xbnode"
 readonly XB_BIN="/usr/local/bin/xb"
 readonly NODE_DIR="/etc/xboard-node"
+readonly NODE_CONFIG="$NODE_DIR/config.yml"
+readonly NODE_RELEASE_URL="https://github.com/cedar2025/xboard-node/releases/latest/download"
 readonly NODE_BIN="/usr/local/bin/xboard-node"
 readonly NODE_CTL="/usr/local/bin/xbctl"
 readonly NODE_CTL_LINK="/usr/bin/xbctl"
@@ -18,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.5"
+readonly SCRIPT_VERSION="0.3.6"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -38,7 +40,7 @@ xb - V2bX 风格的 Xboard-Node 管理器
 
 用法:
   xb                         进入交互菜单
-  xb install                 配置并安装一个节点实例
+  xb install                 安装 Xboard-Node 并引导首次配置
   xb add-node                连续添加节点
   xb list                    列出已绑定的节点
   xb status                  查看服务状态
@@ -204,39 +206,29 @@ prompt_node_type() {
     done
 }
 
-prompt_kernel() {
-    local default=1 choice node_type
-    if [[ $1 == xray ]]; then default=2; fi
-    printf '%s\n' '选择内核' '  1. sing-box' '  2. Xray' '  3. 按节点类型选择' '  0. 返回' >&2
+# Hy2 和 Hysteria v1 共用面板类型。XHTTP 是 VLESS 的传输方式。
+readonly -a NODE_PANEL_TYPES=( [1]=hysteria [2]=vless [3]=vmess [4]=trojan [5]=shadowsocks
+    [6]=hysteria [7]=tuic [8]=naive [9]=socks [10]=http [11]=anytls [12]=mieru [13]=vless )
+
+prompt_protocol_kernel() {
+    local protocol="$1" preferred="$2" default=1 choice
+    case "$protocol" in
+        13) printf xray; return 0 ;;
+        2|3|4|5|9|10) ;;
+        *) printf singbox; return 0 ;;
+    esac
+    [[ $preferred != xray ]] || default=2
+    printf '%s\n' '  1. sing-box' '  2. Xray' '  0. 返回' >&2
     while true; do
-        printf '请输入数字 [默认 %s]: ' "$default" >&2
+        printf '选择内核 [默认 %s]: ' "$default" >&2
         IFS= read -r choice || return 1
         case "${choice:-$default}" in
-            1) printf 'singbox'; return 0 ;;
-            2) printf 'xray'; return 0 ;;
-            3)
-                node_type=$(prompt_node_type '返回内核选择') || continue
-                if [[ $node_type == 13 ]]; then
-                    log_info 'VLESS XHTTP 使用 Xray。' >&2
-                    printf 'xray'
-                else
-                    log_info "${NODE_TYPE_LABELS[node_type]} 使用 sing-box。" >&2
-                    printf 'singbox'
-                fi
-                return 0
-                ;;
+            1) printf singbox; return 0 ;;
+            2) printf xray; return 0 ;;
             0) return 1 ;;
-            *) log_warn '请输入 1、2、3 或 0。' >&2 ;;
+            *) log_warn '请输入 1、2 或 0。' >&2 ;;
         esac
     done
-}
-
-prepare_settings() {
-    load_config
-    DEFAULT_KERNEL=$(prompt_kernel "$DEFAULT_KERNEL") || return 1
-    PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) || return 1
-    DEFAULT_NODE_ID=$(prompt_value '节点 ID' "$DEFAULT_NODE_ID" validate_node_id) || return 1
-    PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN") || return 1
 }
 
 fetch_installer() {
@@ -248,12 +240,23 @@ fetch_installer() {
 }
 
 run_official_installer() (
-    local action="$1" panel="$2" token="$3" node_id="$4" kernel="$5" installer
+    local action="$1" installer
+    shift
     installer=$(mktemp) || return 1
     trap 'rm -f -- "$installer"' EXIT
     fetch_installer "$installer" || return 1
+    if [[ $action == upgrade ]]; then
+        bash "$installer" upgrade --yes
+        return $?
+    fi
+    local panel="$1" token="$2" node_id="$3" kernel="$4" node_type="${5:-}"
+    local -a extra=()
+    [[ -z $node_type ]] || extra+=(--node-type "$node_type")
+    if [[ ${6:-} == reuse-binaries ]]; then
+        extra+=(--binary "$NODE_BIN" --xbctl-binary "$NODE_CTL")
+    fi
     bash "$installer" "$action" --mode node --panel "$panel" --token "$token" \
-        --node-id "$node_id" --kernel "$kernel" --yes
+        --node-id "$node_id" --kernel "$kernel" --yes "${extra[@]}"
 )
 
 parse_install_args() {
@@ -273,23 +276,95 @@ parse_install_args() {
     validate_kernel "$DEFAULT_KERNEL"
 }
 
-install_node() {
+install_node_binaries() (
+    local arch stage artifact target check
+    [[ -x $NODE_BIN && -x $NODE_CTL ]] && return 0
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) log_error 'CPU 架构不受支持，仅支持 amd64 和 arm64。'; return 1 ;;
+    esac
+    stage=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    for artifact in xboard-node xbctl; do
+        if [[ $artifact == xboard-node ]]; then target=$NODE_BIN; check=-v; else target=$NODE_CTL; check=version; fi
+        if [[ -e $target || -L $target ]]; then
+            [[ -x $target && -f $target ]] || { log_error "程序路径不可用：$target"; return 1; }
+            continue
+        fi
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            "$NODE_RELEASE_URL/$artifact-linux-$arch" -o "$stage/$artifact" || return 1
+        chmod 755 "$stage/$artifact" || return 1
+        "$stage/$artifact" "$check" >/dev/null || return 1
+    done
+    for artifact in xboard-node xbctl; do
+        [[ -f $stage/$artifact ]] || continue
+        if [[ $artifact == xboard-node ]]; then target=$NODE_BIN; else target=$NODE_CTL; fi
+        install -m 755 "$stage/$artifact" "$target" || return 1
+    done
+)
+
+install_node() (
     require_root
     require_base_commands
+    local protocol node_type='' lock_fd rows answer reuse=''
+    require_command flock
+    ensure_config_dir || return 1
+    exec {lock_fd}>"$LOCK_FILE" || return 1
+    flock -x -w 5 "$lock_fd" || { log_error '另一个 xb 操作正在运行，请稍后重试。'; return 1; }
     if [ "$#" -gt 0 ]; then
         parse_install_args "$@" || return 1
-    elif ! prepare_settings; then
-        log_info '已取消安装或重配。'
-        return 1
+    else
+        log_step '安装或检查 Xboard-Node 程序'
+        install_node_binaries || { log_error '程序安装失败，请查看上方错误。'; return 1; }
+        log_info 'Xboard-Node 程序已安装。'
+        if [[ -e $NODE_CONFIG || -L $NODE_CONFIG ]]; then
+            if ! rows=$("$NODE_CTL" list --output text) || [[ $rows != ID[[:space:]]* || $rows != *$'\n'* ]]; then
+                log_error "无法读取已有节点配置：$NODE_CONFIG。原文件已保留，请用 xb doctor 查看。"
+                return 1
+            fi
+            if [[ ! -f $NODE_UNIT ]]; then
+                log_warn '已保留原有节点配置。服务文件缺失，可在菜单选 2 恢复服务。'
+            else
+                log_info '已检测到节点配置。要添加新节点，请选择菜单 12。'
+            fi
+            return 0
+        fi
+        if systemctl is-active --quiet "$NODE_SERVICE"; then
+            log_error '服务正在运行，但默认节点配置不存在。请先核对当前服务配置。'
+            return 1
+        fi
+        while true; do
+            printf '未检测到节点配置，是否现在配置？[Y/n，回车配置]: ' >&2
+            IFS= read -r answer || answer=n
+            case "${answer,,}" in
+                ''|y|yes) break ;;
+                n|no|0) log_info '程序已安装。下次在菜单选 1 继续配置。'; return 0 ;;
+                *) log_warn '请输入 Y 或 N。' ;;
+            esac
+        done
+        load_config
+        protocol=$(prompt_node_type '返回菜单') || return 0
+        node_type=${NODE_PANEL_TYPES[protocol]}
+        DEFAULT_KERNEL=$(prompt_protocol_kernel "$protocol" "$DEFAULT_KERNEL") || return 0
+        log_info "${NODE_TYPE_LABELS[protocol]} 使用 $DEFAULT_KERNEL。"
+        PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) || return 0
+        DEFAULT_NODE_ID=$(prompt_value '节点 ID' "$DEFAULT_NODE_ID" validate_node_id) || return 0
+        PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN") || return 0
+        reuse=reuse-binaries
     fi
-    log_step '安装 Xboard-Node'
-    run_official_installer install "$PANEL_URL" "$PANEL_TOKEN" "$DEFAULT_NODE_ID" "$DEFAULT_KERNEL" || {
-        log_error '安装失败，请查看上方安装器输出。'
+    log_step '写入节点配置并启动服务'
+    run_official_installer install "$PANEL_URL" "$PANEL_TOKEN" "$DEFAULT_NODE_ID" "$DEFAULT_KERNEL" "$node_type" "$reuse" || {
+        log_error '配置或启动失败，请查看上方安装器输出。'
         return 1
     }
     save_config || { log_error '节点已安装，但管理配置保存失败。'; return 1; }
-    log_info '安装完成，可运行 xb status 查看状态。'
-}
+    log_info '节点已配置，可运行 xb status 查看状态。'
+    if [[ -n $reuse ]]; then
+        exec {lock_fd}>&-
+        if continue_adding_nodes; then add_node current-panel; fi
+    fi
+)
 
 panel_binding_key() {
     local url="${1%%[?#]*}" scheme rest host path=''
@@ -301,7 +376,7 @@ panel_binding_key() {
 }
 
 add_node_binding() (
-    local node_id="$1" kernel="$2" lock_fd rows panel_key id mode panel target rest
+    local node_id="$1" kernel="$2" node_type="$3" lock_fd rows panel_key id mode panel target rest
     # Serialize the duplicate check and bind for concurrent xb sessions.
     ensure_config_dir || return 1
     exec {lock_fd}>"$LOCK_FILE" || return 1
@@ -320,7 +395,7 @@ add_node_binding() (
             return 2
         fi
     done <<< "$rows"
-    "$NODE_CTL" bind add-node --panel-url "$PANEL_URL" --token "$PANEL_TOKEN" --node-id "$node_id" --kernel "$kernel" || return 1
+    "$NODE_CTL" bind add-node --panel-url "$PANEL_URL" --token "$PANEL_TOKEN" --node-id "$node_id" --kernel "$kernel" --node-type "$node_type" || return 1
 )
 
 continue_adding_nodes() {
@@ -339,10 +414,11 @@ continue_adding_nodes() {
 add_node() {
     require_root
     [[ -x $NODE_CTL ]] || { log_error '尚未安装 Xboard-Node，请先运行 xb install。'; return 1; }
+    [[ -s $NODE_CONFIG ]] || { log_error '请先在菜单选 1 完成首次配置。'; return 1; }
     require_command flock
     load_config
-    local node_id kernel choice rc added=0 result=0
-    if [[ -n $PANEL_URL && -n $PANEL_TOKEN ]]; then
+    local node_id kernel protocol choice rc added=0 result=0
+    if [[ ${1:-} != current-panel && -n $PANEL_URL && -n $PANEL_TOKEN ]]; then
         printf '  1. 使用已保存的面板 %s\n  2. 输入其他面板\n  0. 返回\n' "$PANEL_URL"
         while true; do
             printf '请选择面板 [默认 1]: ' >&2
@@ -360,10 +436,11 @@ add_node() {
         PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN") || return 0
     fi
     log_info '每次添加成功后，Xboard-Node 会短暂重启。'
-    while node_id=$(prompt_value '要添加的节点 ID' '' validate_node_id); do
-        kernel=$(prompt_kernel "$DEFAULT_KERNEL") || break
-        if ! confirm_action "添加节点 $node_id（$kernel）？"; then break; fi
-        if add_node_binding "$node_id" "$kernel"; then
+    while protocol=$(prompt_node_type '完成添加'); do
+        kernel=$(prompt_protocol_kernel "$protocol" "$DEFAULT_KERNEL") || break
+        node_id=$(prompt_value '要添加的节点 ID' '' validate_node_id) || break
+        if ! confirm_action "添加节点 $node_id（${NODE_TYPE_LABELS[protocol]} / $kernel）？"; then break; fi
+        if add_node_binding "$node_id" "$kernel" "${NODE_PANEL_TYPES[protocol]}"; then
             added=$((added + 1))
             log_info "节点 $node_id 已添加。"
         else
@@ -400,9 +477,8 @@ service_action() {
 update_node() {
     require_root
     require_base_commands
-    load_config
-    [ -n "${PANEL_URL:-}" ] || { log_error "没有保存的配置，请先运行 xb install"; exit 1; }
-    run_official_installer upgrade "$PANEL_URL" "$PANEL_TOKEN" "${DEFAULT_NODE_ID:-1}" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}"
+    [[ -s $NODE_CONFIG ]] || { log_error '未检测到节点配置，请先在菜单选 1。'; return 1; }
+    run_official_installer upgrade || return 1
     log_info "升级完成"
 }
 
@@ -488,7 +564,9 @@ show_menu_status() {
     local state="未安装"
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xboard-node.service 2>/dev/null; then
         state="运行中"
-    elif [ -f /etc/systemd/system/xboard-node.service ]; then
+    elif [[ -x $NODE_BIN && -x $NODE_CTL && ! -e $NODE_CONFIG ]]; then
+        state="程序已安装，等待配置"
+    elif [ -f "$NODE_UNIT" ]; then
         state="已安装，未运行"
     fi
     printf '当前状态: %s\n' "$state"
@@ -946,7 +1024,7 @@ menu() {
         printf '%b\n' "${CYAN}============================================================${NC}"
         printf '%b xb  Xboard-Node 后端管理脚本%b\n' "$BOLD" "$NC"
         printf '%b\n' "${CYAN}============================================================${NC}"
-        echo "  1. 安装或重配 Xboard-Node"
+        echo "  1. 安装 Xboard-Node / 首次配置"
         echo "  2. 更新 Xboard-Node"
         echo "  3. 卸载 Xboard-Node"
         echo "------------------------------------------------------------"
@@ -973,8 +1051,8 @@ menu() {
         printf '请输入选择 [默认 0 退出]: ' >&2
         IFS= read -r choice || return 0
         case "$choice" in
-            1) ( install_node ) || :; pause_menu ;;
-            2) update_node; pause_menu ;;
+            1) install_node || :; pause_menu ;;
+            2) update_node || :; pause_menu ;;
             3) uninstall_menu ;;
             4) manage_service start; pause_menu ;;
             5) manage_service stop; pause_menu ;;
