@@ -96,3 +96,9 @@ xb uninstall --all    # 完整卸载节点、配置和 xb 命令
 ```text
 https://github.com/cedar2025/xboard-node
 ```
+
+## HTTP 证书重试
+
+节点使用 HTTP 证书模式时，在 `xb` 菜单选 `18`，或运行 `sudo xb cert-http`。请先确认域名解析到本机，公网 TCP 80 可以访问。脚本会提示近期日志中的 Let’s Encrypt 限流期限，并检查本机 TCP 80。
+
+TCP 80 空闲时，确认后重启一次 Xboard-Node。只有 Nginx 监听 TCP 80 且系统的 `nginx.service` 正在运行时，才提供停止 Nginx 的选项。停止会影响该机器上的 Nginx 网站。脚本最多等待约 30 秒检查本次启动的证书日志，未确认时尝试恢复 Nginx。确认成功后 Nginx 保持停止。若需要恢复网站，可以在宝塔重新启动 Nginx，但需要重新安排后续证书验证和续签。

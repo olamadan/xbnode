@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+source <(sed -e '$d' -e 's@"/etc/@"$tmp/etc/@g' xb)
+require_root() { :; }
+ensure_config_dir() { mkdir -p "$CONFIG_DIR"; }
+flock() { return "${mock_lock:-0}"; }
+sleep() { :; }
+mkdir -p "$NODE_DIR"
+printf 'fixture\n' > "$NODE_CONFIG"
+fixture_invocation=0123456789abcdef0123456789abcdef
+systemctl() {
+    case "$1" in
+        is-active) return 0 ;;
+        show) printf '%s\n' "$fixture_invocation" ;;
+        stop) printf 'stop nginx\n' >> "$tmp/actions"; touch "$tmp/stopped" ;;
+        start) printf 'start nginx\n' >> "$tmp/actions"; rm -f "$tmp/stopped" ;;
+        restart) printf 'restart node\n' >> "$tmp/actions"; return "${mock_restart:-0}" ;;
+        *) return 1 ;;
+    esac
+}
+ss() {
+    if [[ ${mock_owner:-nginx} != free && ! -f $tmp/stopped ]]; then
+        printf 'LISTEN 0 511 [::]:80 [::]:* users:(("%s",pid=11,fd=9))\n' "${mock_owner:-nginx}"
+    fi
+}
+journalctl() {
+    if [[ $* == *"_SYSTEMD_INVOCATION_ID=$fixture_invocation" ]]; then
+        printf '%s\n' "${mock_current_logs:-}"
+    elif [[ $* == *'_SYSTEMD_INVOCATION_ID='* ]]; then
+        return 1
+    else
+        printf '%s\n' "${mock_recent_logs:-}"
+    fi
+}
+: > "$tmp/actions"
+cert_http_retry > "$tmp/screen" 2>&1 <<< ''
+[[ ! -s $tmp/actions ]]
+if mock_owner=apache2 cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
+[[ ! -s $tmp/actions ]]
+if mock_lock=1 cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
+[[ ! -s $tmp/actions ]]
+mock_limit='HTTP 429 urn:ietf:params:acme:error:rateLimited, retry after 2099-12-03 21:58:33 UTC'
+if mock_recent_logs=$mock_limit cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
+[[ ! -s $tmp/actions && $(cat "$tmp/screen") == *'2099-12-03 21:58:33 UTC'* ]]
+report=$(mock_recent_logs=$mock_limit mock_logs=$mock_limit doctor_logs)
+[[ $report == *'发现 Let’s Encrypt 限流记录'* ]]
+# Failed restart and missing confirmation must both restore Nginx.
+for mock_restart in 1 0; do
+    : > "$tmp/actions"
+    if cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
+    [[ ! -f $tmp/stopped && $(cat "$tmp/actions") == $'stop nginx\nrestart node\nstart nginx' ]]
+done
+: > "$tmp/actions"
+mock_current_logs=$'cert: material updated, has_cert=true\nINFO [hysteria2:21564] started, 5 users' cert_http_retry > "$tmp/screen" 2>&1 <<< 1
+[[ -f $tmp/stopped && $(cat "$tmp/actions") == $'stop nginx\nrestart node' ]]
+: > "$tmp/actions"
+mock_owner=free mock_current_logs=$'certificate obtained successfully\nINFO [hysteria2:21564] started, 5 users' cert_http_retry > "$tmp/screen" 2>&1 <<< 1
+[[ $(cat "$tmp/actions") == 'restart node' ]]
+printf 'HTTP 证书重试模拟测试通过\n'
