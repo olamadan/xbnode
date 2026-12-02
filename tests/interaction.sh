@@ -105,7 +105,7 @@ cmp "$NODE_CONFIG" "$tmp/before"
 if mock_install_status=1 update_node >/dev/null 2>&1; then exit 1; fi
 update_node >/dev/null
 [[ $(wc -l < "$tmp/upgrades") -eq 2 ]]
-menu > "$tmp/screen" 2>&1 <<< $'12\n\n13\n99\n1\n1\n21\n1\n\n13\n22\n1\nY\n2\n2\n23\n1\nN\n\n0'
+menu > "$tmp/screen" 2>&1 <<< $'12\n1\n\n13\n99\n1\n1\n21\n1\n\n13\n22\n1\nY\n2\n2\n23\n1\nN\n\n0'
 printf '%s\n' 'https://panel.example.net|21|singbox|hysteria' 'https://panel.example.net|22|xray|vless' 'https://panel.example.net|23|xray|vless' > "$tmp/expected-binds"
 cmp -- "$tmp/expected-binds" "$tmp/binds"
 cmp -- "$tmp/old-config" "$CONFIG_FILE"

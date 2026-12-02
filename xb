@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.12"
+readonly SCRIPT_VERSION="0.3.13"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -42,6 +42,7 @@ xb - V2bX 风格的 Xboard-Node 管理器
   xb                         进入交互菜单
   xb install                 安装 Xboard-Node 并引导首次配置
   xb add-node                连续添加节点
+  xb rebuild-config          重新生成全部节点配置
   xb list                    列出已绑定的节点
   xb status                  查看服务状态
   xb logs                    查看实时日志
@@ -330,7 +331,7 @@ install_node() (
             if [[ ! -f $NODE_UNIT ]]; then
                 log_warn '已保留原有节点配置。服务文件缺失，可在菜单选 2 恢复服务。'
             else
-                log_info '已检测到节点配置。要添加新节点，请选择菜单 12。'
+                log_info '已检测到节点配置。要添加或重新生成节点，请选择菜单 12「节点配置」。'
             fi
             return 0
         fi
@@ -415,29 +416,36 @@ continue_adding_nodes() {
     done
 }
 
+prompt_binding_panel() {
+    local choice
+    if [[ -n $PANEL_URL && -n $PANEL_TOKEN ]]; then
+        printf '  1. 使用当前面板 %s\n  2. 输入其他面板\n  0. 返回\n' "$PANEL_URL"
+        while true; do
+            printf '请选择面板 [默认 1]: ' >&2
+            IFS= read -r choice || return 1
+            case "${choice:-1}" in
+                1) break ;;
+                2) PANEL_URL=''; PANEL_TOKEN=''; break ;;
+                0) return 1 ;;
+                *) log_warn '请输入 1、2 或 0。' ;;
+            esac
+        done
+    fi
+    if [[ -z $PANEL_URL || -z $PANEL_TOKEN ]]; then
+        PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) || return 1
+        PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN") || return 1
+    fi
+}
+
 add_node() {
     require_root
     [[ -x $NODE_CTL ]] || { log_error '尚未安装 Xboard-Node，请先运行 xb install。'; return 1; }
     [[ -s $NODE_CONFIG ]] || { log_error '请先在菜单选 1 完成首次配置。'; return 1; }
     require_command flock
     load_config
-    local node_id kernel protocol choice rc added=0 result=0
-    if [[ ${1:-} != current-panel && -n $PANEL_URL && -n $PANEL_TOKEN ]]; then
-        printf '  1. 使用已保存的面板 %s\n  2. 输入其他面板\n  0. 返回\n' "$PANEL_URL"
-        while true; do
-            printf '请选择面板 [默认 1]: ' >&2
-            IFS= read -r choice || return 0
-            case "${choice:-1}" in
-                1) break ;;
-                2) PANEL_URL=''; PANEL_TOKEN=''; break ;;
-                0) return 0 ;;
-                *) log_warn '请输入 1、2 或 0。' ;;
-            esac
-        done
-    fi
-    if [[ -z $PANEL_URL || -z $PANEL_TOKEN ]]; then
-        PANEL_URL=$(prompt_value 'Xboard 面板地址' "$PANEL_URL" validate_url) || return 0
-        PANEL_TOKEN=$(prompt_secret "$PANEL_TOKEN") || return 0
+    local node_id kernel protocol rc added=0 result=0
+    if [[ ${1:-} != current-panel || -z $PANEL_URL || -z $PANEL_TOKEN ]]; then
+        prompt_binding_panel || return 0
     fi
     log_info '每次添加成功后，Xboard-Node 会短暂重启。'
     while protocol=$(prompt_node_type '完成添加'); do
@@ -462,6 +470,166 @@ add_node() {
     fi
     return "$result"
 }
+
+# The backup remains available after both success and automatic rollback.
+restore_rebuilt_config() {
+    local name
+    systemctl stop "$NODE_SERVICE" || return 1
+    for name in config.yml credentials.env install-meta.json; do
+        if [[ -f $backup/$name ]]; then
+            cp -p -- "$backup/$name" "$stage/restore-$name" &&
+                mv -fT -- "$stage/restore-$name" "$NODE_DIR/$name" || return 1
+        else
+            rm -f -- "$NODE_DIR/$name" || return 1
+        fi
+    done
+    if (( was_active )); then
+        systemctl start "$NODE_SERVICE" && systemctl is-active --quiet "$NODE_SERVICE" || return 1
+    fi
+}
+
+check_rebuilt_service() {
+    local health_port="$1" invocation current attempt
+    invocation=$(systemctl show --property=InvocationID --value "$NODE_SERVICE") || return 1
+    [[ -n $invocation ]] || return 1
+    for ((attempt=1; attempt<=30; attempt++)); do
+        sleep 1
+        systemctl is-active --quiet "$NODE_SERVICE" || return 1
+        current=$(systemctl show --property=InvocationID --value "$NODE_SERVICE") || return 1
+        [[ $current == "$invocation" ]] || return 1
+        if (( attempt >= 3 )); then
+            if [[ -z $health_port ]] || curl -fsS --max-time 1 "http://127.0.0.1:$health_port/healthz" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+rebuild_config() (
+    require_root
+    require_command systemctl
+    require_command flock
+    [[ -x $NODE_CTL && -s $NODE_CONFIG && -f $NODE_UNIT ]] || {
+        log_error '请先完成 Xboard-Node 安装和首次配置。'
+        return 1
+    }
+    umask 077
+    local stage backup='' lock_fd name path protocol kernel node_id key generated instance
+    local health_port version='' first_url='' first_token='' first_id='' first_kernel='' fragment
+    local applying=0 was_active=0
+    local -a summary=() args=()
+    local -A selected=() instances=()
+    ensure_config_dir || return 1
+    exec {lock_fd}>"$LOCK_FILE" || return 1
+    flock -x -w 5 "$lock_fd" || { log_error '另一个 xb 操作正在运行，请稍后重试。'; return 1; }
+    fragment=$(systemctl show --property=FragmentPath --value "$NODE_SERVICE") || return 1
+    [[ $fragment == "$NODE_UNIT" ]] || { log_error '当前服务使用自定义服务文件，无法从此菜单重新配置。'; return 1; }
+    for name in config.yml credentials.env install-meta.json; do
+        path="$NODE_DIR/$name"
+        if [[ -L $path || ( -e $path && ! -f $path ) ]]; then
+            log_error "配置路径不是普通文件：$path"
+            return 1
+        fi
+    done
+    health_port=$("$NODE_CTL" config health-port --config "$NODE_CONFIG") || return 1
+    if [[ -n $health_port ]]; then
+        [[ $health_port =~ ^[1-9][0-9]{0,4}$ ]] && (( health_port <= 65535 )) || return 1
+        require_command curl
+    fi
+    if [[ -f $NODE_DIR/install-meta.json ]]; then
+        version=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([[:alnum:].+_-]*\)".*/\1/p' "$NODE_DIR/install-meta.json") || return 1
+    fi
+    stage=$(mktemp -d "$NODE_DIR/.xb-rebuild.XXXXXX") || return 1
+    trap '
+        rc=$?
+        trap "" HUP INT TERM
+        if (( applying )); then
+            if restore_rebuilt_config; then
+                log_warn "已恢复旧配置和之前的服务运行状态。备份：$backup"
+            else
+                log_error "自动恢复未完成，请保留备份：$backup"
+            fi
+        fi
+        rm -f -- "$stage/"{config.yml,credentials.env,install-meta.json,restore-config.yml,restore-credentials.env,restore-install-meta.json}
+        rmdir -- "$stage" || :
+        exit "$rc"
+    ' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    load_config
+    log_info '请添加这台服务器要保留的全部节点。输入 0 可取消配置。'
+    while true; do
+        protocol=$(prompt_node_type '取消重新生成') || return 0
+        kernel=$(prompt_protocol_kernel "$protocol" "$DEFAULT_KERNEL") || return 0
+        prompt_binding_panel || return 0
+        node_id=$(prompt_value '节点 ID' '' validate_node_id) || return 0
+        key="$(panel_binding_key "$PANEL_URL")|$node_id"
+        if [[ ${selected["$key"]+present} ]]; then
+            log_warn "该面板的节点 $node_id 已加入本次配置。"
+            continue
+        fi
+        args=(config init --mode node --panel-url "$PANEL_URL" --token "$PANEL_TOKEN"
+            --node-id "$node_id" --kernel "$kernel" --node-type "${NODE_PANEL_TYPES[protocol]}"
+            --install-root "$NODE_DIR" --output "$stage/config.yml"
+            --credentials-out "$stage/credentials.env" --meta "$stage/install-meta.json" --version "$version")
+        if (( ${#summary[@]} )); then
+            args+=(--config "$stage/config.yml" --credentials-in "$stage/credentials.env")
+        else
+            args+=(--health-port "${health_port:-0}")
+        fi
+        if ! generated=$("$NODE_CTL" "${args[@]}" 2>/dev/null) ||
+            [[ ! -s $stage/config.yml || ! -s $stage/credentials.env || ! -s $stage/install-meta.json ]]; then
+            log_error '节点配置生成失败。请核对面板地址、节点 ID 和 xbctl 版本。'
+            return 1
+        fi
+        instance=$(sed -n 's/^INSTANCE_ID=//p' <<< "$generated") || return 1
+        if [[ ! $instance =~ ^[a-z0-9-]+$ || ${instances["$instance"]+present} ]]; then
+            log_error 'xbctl 未生成唯一的节点配置，已取消。'
+            return 1
+        fi
+        selected[$key]=1
+        instances[$instance]=1
+        if (( ${#summary[@]} == 0 )); then
+            first_url=$PANEL_URL first_token=$PANEL_TOKEN first_id=$node_id first_kernel=$kernel
+        fi
+        summary+=("$PANEL_URL · $node_id · ${NODE_TYPE_LABELS[protocol]} / $kernel")
+        log_info "节点 $node_id 已加入本次配置。"
+        continue_adding_nodes || break
+    done
+    printf '本次将绑定 %s 个节点：\n' "${#summary[@]}"
+    printf '  %s\n' "${summary[@]}"
+    log_warn '将替换整份本机节点配置并启动服务。旧配置会备份，连接可能短暂中断。'
+    confirm_action '确认应用新配置？' 1 || { log_info '已取消，原配置仍在使用。'; return 0; }
+
+    backup=$(mktemp -d "$CONFIG_DIR/rebuild-backup.XXXXXX") || return 1
+    for name in config.yml credentials.env install-meta.json; do
+        if [[ -f $NODE_DIR/$name ]]; then
+            cp -p -- "$NODE_DIR/$name" "$backup/$name" || return 1
+        fi
+    done
+    if [[ -f $CONFIG_FILE ]]; then cp -p -- "$CONFIG_FILE" "$backup/config.env" || return 1; fi
+    chmod 600 -- "$stage/config.yml" "$stage/credentials.env" "$stage/install-meta.json" || return 1
+    if systemctl is-active --quiet "$NODE_SERVICE"; then was_active=1; fi
+    applying=1
+    systemctl stop "$NODE_SERVICE" || { log_error '停止服务失败。'; return 1; }
+    for name in config.yml credentials.env install-meta.json; do
+        mv -fT -- "$stage/$name" "$NODE_DIR/$name" || { log_error '写入新配置失败。'; return 1; }
+    done
+    if ! systemctl start "$NODE_SERVICE" || ! check_rebuilt_service "$health_port"; then
+        log_error '新配置的服务启动检查失败。'
+        return 1
+    fi
+    PANEL_URL=$first_url PANEL_TOKEN=$first_token DEFAULT_NODE_ID=$first_id DEFAULT_KERNEL=$first_kernel
+    # Keep the final atomic defaults write and the commit together on interruption.
+    trap '' HUP INT TERM
+    save_config || { log_error '无法保存管理脚本的默认配置。'; return 1; }
+    applying=0
+    log_info "已生成全部节点配置，服务已启动。旧配置备份：$backup"
+    log_info '请用客户端测试每个节点。连不上时可在菜单选 17 诊断。'
+)
 
 service_action() {
     require_root
@@ -1189,6 +1357,21 @@ node_doctor() {
     doctor_logs "$state"
 }
 
+node_config_menu() {
+    local choice
+    printf '%s\n' '节点配置' '  1. 连续添加节点' '  2. 重新生成全部节点配置' '  0. 返回主菜单'
+    while true; do
+        printf '请选择 [默认 0 返回]: ' >&2
+        IFS= read -r choice || return 0
+        case "$choice" in
+            1) ( add_node ) || :; pause_menu; return 0 ;;
+            2) rebuild_config || :; pause_menu; return 0 ;;
+            0|'') return 0 ;;
+            *) log_warn '请输入 1、2 或 0。' ;;
+        esac
+    done
+}
+
 menu() {
     local choice
     while true; do
@@ -1208,7 +1391,7 @@ menu() {
         echo "  10. 取消开机自启"
         echo "------------------------------------------------------------"
         echo "  11. 查看已绑定节点"
-        echo "  12. 连续添加节点"
+        echo "  12. 节点配置"
         echo "  13. 查看保存的配置"
         echo "  14. 查看版本"
         echo "  15. 更新管理脚本"
@@ -1234,7 +1417,7 @@ menu() {
             9) manage_service enable; pause_menu ;;
             10) manage_service disable; pause_menu ;;
             11) manage_service list; pause_menu ;;
-            12) ( add_node ) || :; pause_menu ;;
+            12) node_config_menu ;;
             13) show_config_hint; pause_menu ;;
             14) show_version; pause_menu ;;
             15) update_script; pause_menu ;;
@@ -1252,6 +1435,7 @@ main() {
     case "$command" in
         install) shift; install_node "$@" ;;
         add-node|add_node|addnode) add_node ;;
+        rebuild-config) rebuild_config ;;
         list) manage_service list ;;
         status|logs|log|start|stop|restart) if [ "$command" = "log" ]; then manage_service logs; else manage_service "$command"; fi ;;
         enable|disable) manage_service "$command" ;;
