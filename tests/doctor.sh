@@ -43,9 +43,11 @@ report=$(node_doctor 2>&1 <<< $'0')
 mock_logs='WARN hysteria requires TLS certificate files on disk'
 report=$(mock_current_logs='INFO [hysteria2:11645] started, 5 users' node_doctor 2>&1 <<< 0)
 [[ $report == *'本次启动的日志'* && $report == *'所查日志未发现常见错误'* ]]
-[[ $report != *'证书异常'* && $report != *'菜单 18'* && $report != *'tls insecure'* ]]
+[[ $report != *'证书缺失'* && $report != *'菜单 18'* && $report != *'tls insecure'* ]]
 report=$(node_doctor 2>&1 <<< 0)
-[[ $report == *'本次启动的日志中有证书异常记录'* && $report != *'菜单 18'* ]]
+[[ $report == *'证书缺失或加载失败'* && $report != *'菜单 18'* ]]
+report=$(mock_current_logs='ERROR failed to apply runtime cert config mode=http error=obtain certificate: Invalid response from http://node.example.com/.well-known/acme-challenge/fixture-secret: 400' node_doctor 2>&1 <<< 0)
+[[ $report == *'ACME HTTP-01 验证收到了错误响应'* && $report == *'菜单 18'* && $report != *fixture-secret* ]]
 report=$(mock_invocation=invalid node_doctor 2>&1 <<< 0)
 [[ $report == *'无法确认本次启动的日志范围'* && $report != *'缺少或加载证书失败'* ]]
 

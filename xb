@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.11"
+readonly SCRIPT_VERSION="0.3.12"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -1095,38 +1095,36 @@ doctor_logs() {
         case "$line" in
             *'certificate obtained successfully'*|*'cert: material updated, has_cert=true'*) acme='' ;;
             *'invalid response from http'*'/.well-known/acme-challenge/'*) acme=http_response ;;
-            *'obtain certificate'*|*'could not get certificate from issuer'*)
+            *'obtain certificate'*|*'could not get certificate from issuer'*|*'failed to apply runtime cert config'*)
                 [[ -n $acme ]] || acme=other ;;
         esac
         case "$line" in
-            *'requires tls certificate'*|*'failed to load tls certificate'*) tls=1 ;;
+            *'requires tls certificate'*|*'failed to load tls certificate'*|*'tls required'*) tls=1 ;;
             *'address already in use'*) conflict=1 ;;
             *'unsupported protocol'*|*'unsupported transport'*|*'does not support transport'*|*xhttp*sing-box*|*sing-box*xhttp*) kernel=1 ;;
             *'status 401:'*|*'status 403:'*|*'status code: 401'*|*'status code: 403'*|*'status=401'*|*'status=403'*|*'http 401'*) panel=1 ;;
         esac
     done <<< "$logs"
     deadline=$(cert_retry_deadline <<< "$logs") || deadline=''
-    if [[ $state == active ]]; then
-        if [[ -n $acme$tls$deadline ]]; then
-            log_info '本次启动的日志中有证书异常记录。节点目前能连接的话，可以忽略这条记录。'
-        fi
-    else
-        if [[ -n $deadline ]]; then
-            log_warn "发现 Let’s Encrypt 限流记录，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
-        fi
-        case "$acme" in
-            http_response)
-                log_warn 'ACME HTTP-01 验证收到了错误响应。请核对域名是否指向本机，以及 TCP 80 由谁处理。'
-                if command -v ss >/dev/null 2>&1; then
-                    printf '%s\n' '本机 TCP 80 监听情况'
-                    ss -H -l -n -p -t 'sport = :80' || log_warn '无法读取 TCP 80 监听。'
-                fi
-                log_info '如果 Nginx 正在使用 TCP 80，请核对验证路径的转发，或在 Xboard 改用 DNS 验证。'
-                ;;
-            other) log_warn '发现证书签发失败。请在 xb logs 查看具体错误，再核对证书域名和验证方式。' ;;
-        esac
-        if [[ -n $acme || -n $tls ]]; then log_info 'HTTP 模式可用菜单 18 检查 TCP 80 并重试证书。'; fi
-        [[ -z $tls ]] || log_warn '发现缺少或加载证书失败的记录。请在 Xboard 检查 Hy2 证书设置和 SNI，证书可用后刷新订阅。'
+    if [[ -n $deadline ]]; then
+        log_warn "发现 Let’s Encrypt 限流记录，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
+    fi
+    case "$acme" in
+        http_response)
+            log_warn 'ACME HTTP-01 验证收到了错误响应。请核对域名是否指向本机，以及 TCP 80 由谁处理。'
+            if command -v ss >/dev/null 2>&1; then
+                printf '%s\n' '本机 TCP 80 监听情况'
+                ss -H -l -n -p -t 'sport = :80' || log_warn '无法读取 TCP 80 监听。'
+            fi
+            log_info '如果 Nginx 正在使用 TCP 80，请核对验证路径的转发，或在 Xboard 改用 DNS 验证。'
+            ;;
+        other) log_warn '日志记录了证书申请或配置失败。请在菜单 8 查看具体错误，再核对证书域名和证书模式。' ;;
+    esac
+    if [[ -n $tls ]]; then
+        log_warn '日志记录了证书缺失或加载失败。若涉及故障节点，请用菜单 8 查看最新报错，并核对面板里的证书模式。'
+    fi
+    if [[ $acme == http_response || ( $logs == *'mode=http'* && -n $acme$tls$deadline ) ]]; then
+        log_info '确认故障节点用 HTTP 证书模式后，可用菜单 18 检查 TCP 80。遇到限流请等到重试时间。'
     fi
     [[ -z $conflict ]] || log_warn '发现端口被占用的记录。请核对上方监听进程，以及各节点的服务端口是否重复。'
     [[ -z $kernel ]] || log_warn '发现协议或传输方式可能与内核不匹配。VLESS XHTTP 请核对是否选了 Xray。'
