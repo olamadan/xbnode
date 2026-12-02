@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.13"
+readonly SCRIPT_VERSION="0.3.14"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -1167,8 +1167,14 @@ cert_http_retry() (
     log_warn '若本次启动明确报证书限流、证书错误或内核启动错误，将停止整个 Xboard-Node 服务，包括此服务中的其他节点。'
     if [[ -n $listeners ]]; then
         printf '%s\n' "$listeners"
-        if ! cert_nginx_owns_listeners "$listeners" || ! systemctl is-active --quiet nginx.service; then
-            log_error 'TCP 80 被占用，无法由 xb 安全释放。请先处理上方监听进程。'
+        if ! cert_nginx_owns_listeners "$listeners"; then
+            log_error 'TCP 80 被其他进程占用。请先在对应服务的管理界面释放 TCP 80，然后重新进入菜单 18。'
+            return 1
+        fi
+        if ! systemctl is-active --quiet nginx.service; then
+            log_warn 'TCP 80 由 Nginx 监听，但系统的 nginx.service 未运行。宝塔单独管理 Nginx 时可能出现这种情况。'
+            log_info '如果用的是宝塔，请打开「软件商店 → 已安装 → Nginx → 设置」，点击「停止」。停止会中断这台机器上经由 Nginx 的网站（含 HTTPS）。'
+            log_info '回到 xb 重新选 18。看到「TCP 80 当前空闲」后再确认签发。签发完成后如需恢复网站，可在宝塔重新启动 Nginx，并在续签前确认 TCP 80 的验证路径可用。'
             return 1
         fi
         log_warn '停止 Nginx 会中断这台机器上的所有 Nginx 网站（含 HTTPS）。成功后 Nginx 保持停止，开机自启设置照旧。'
@@ -1233,72 +1239,143 @@ cert_http_retry() (
 )
 
 doctor_logs() {
-    local state="${1:-}" invocation logs line acme='' tls='' conflict='' kernel='' panel='' deadline
+    local state="${1:-}" invocation='' logs='' line scope='history' deadline retry_at now recent_start restarts
     local -a journal_args=(-u "$NODE_SERVICE" -b --since '30 minutes ago' -n 200 --no-pager -o cat)
     if [[ $state == active ]]; then
-        printf '\n本次启动的日志（最近 30 分钟，最多 200 行，包含此服务的所有节点）\n'
-        if ! invocation=$(systemctl show -p InvocationID --value "$NODE_SERVICE" 2>/dev/null) ||
-            [[ ! $invocation =~ ^[a-fA-F0-9]{32}$ || $invocation == 00000000000000000000000000000000 ]]; then
-            log_warn '无法确认本次启动的日志范围，可用 xb logs 查看。'
+        invocation=$(systemctl show -p InvocationID --value "$NODE_SERVICE" 2>/dev/null) || invocation=''
+        if [[ $invocation =~ ^[a-fA-F0-9]{32}$ && $invocation != 00000000000000000000000000000000 ]]; then
+            scope=current
+            # A fresh auto-restart may have only startup messages. Include the previous attempt.
+            restarts=$(systemctl show -p NRestarts --value "$NODE_SERVICE" 2>/dev/null) || restarts=''
+            if [[ $restarts =~ ^[1-9][0-9]*$ ]] &&
+                recent_start=$(systemctl show -p ActiveEnterTimestamp --value "$NODE_SERVICE" 2>/dev/null) &&
+                retry_at=$(date -d "$recent_start" +%s 2>/dev/null) && now=$(date +%s) &&
+                (( now >= retry_at && now - retry_at <= 30 )); then
+                scope=restart
+            fi
+        else
+            log_warn '无法确认本次启动的日志范围，将查看近期历史日志。'
+        fi
+    fi
+    if [[ $scope == current ]]; then
+        if ! logs=$(journalctl "${journal_args[@]}" "_SYSTEMD_INVOCATION_ID=$invocation" 2>/dev/null); then
+            log_warn '无法读取日志，可运行 xb logs 查看。'
             return
         fi
-        journal_args+=("_SYSTEMD_INVOCATION_ID=$invocation")
+        if [[ $(systemctl show -p InvocationID --value "$NODE_SERVICE" 2>/dev/null) != "$invocation" ]]; then
+            scope=restart
+        fi
+    fi
+    if [[ $scope == current ]]; then
+        printf '\n本次启动的日志（最近 30 分钟，最多 200 行，包含此服务的所有节点）\n'
     else
         printf '\n近期历史日志（最近 30 分钟，最多 200 行，包含此服务的所有节点）\n'
+        if [[ $scope == restart ]]; then log_warn '服务刚自动重启或查询期间发生重启，以下包含前次启动。'; fi
+        if ! logs=$(journalctl "${journal_args[@]}" 2>/dev/null); then
+            log_warn '无法读取日志，可运行 xb logs 查看。'
+            return
+        fi
     fi
-    if ! command -v journalctl >/dev/null 2>&1 || ! logs=$(journalctl "${journal_args[@]}" 2>/dev/null); then
-        log_warn '无法读取日志，可运行 xb logs 查看。'
+    if [[ -z $logs || $logs == '-- No entries --' ]]; then
+        log_info '该范围内暂无服务日志，可用菜单 8 查看实时日志。'
         return
     fi
-    if [[ $state == active && $(systemctl show -p InvocationID --value "$NODE_SERVICE" 2>/dev/null) != "$invocation" ]]; then
-        log_warn '查询时服务已重新启动，请重新打开节点诊断。'
-        return
-    fi
-    if [[ -z $logs || $logs == "-- No entries --" ]]; then
-        log_info '该范围内暂无服务日志。'
-        return
-    fi
+
+    local -A found=() failed_nodes=()
+    local -a node_ids=()
+    local node_id node_pattern='node service exited with error .*node_id=([1-9][0-9]*)([[:space:]]|$)'
     while IFS= read -r line; do
         line=${line,,}
+        if [[ $line =~ $node_pattern ]]; then
+            node_id=${BASH_REMATCH[1]}
+            if [[ ! ${failed_nodes[$node_id]+present} ]]; then node_ids+=("$node_id"); fi
+            failed_nodes[$node_id]=1
+        fi
         case "$line" in
-            *'certificate obtained successfully'*|*'cert: material updated, has_cert=true'*) acme='' ;;
-            *'invalid response from http'*'/.well-known/acme-challenge/'*) acme=http_response ;;
-            *'obtain certificate'*|*'could not get certificate from issuer'*|*'failed to apply runtime cert config'*)
-                [[ -n $acme ]] || acme=other ;;
+            *'urn:ietf:params:acme:error:ratelimited'*) found[rate]=1 ;;
         esac
         case "$line" in
-            *'requires tls certificate'*|*'failed to load tls certificate'*|*'tls required'*) tls=1 ;;
-            *'address already in use'*) conflict=1 ;;
-            *'unsupported protocol'*|*'unsupported transport'*|*'does not support transport'*|*xhttp*sing-box*|*sing-box*xhttp*) kernel=1 ;;
-            *'status 401:'*|*'status 403:'*|*'status code: 401'*|*'status code: 403'*|*'status=401'*|*'status=403'*|*'http 401'*) panel=1 ;;
+            *'scheduled restart job'*|*'start request repeated too quickly'*) found[restart]=1 ;;
+        esac
+        case "$line" in
+            *'invalid response from http'*'/.well-known/acme-challenge/'*|*'could not start http listener'*) found[http]=1 ;;
+            *'failed to apply runtime cert config'*|*'could not get certificate from issuer'*)
+                found[cert]=1
+                case "$line" in
+                    *'mode=http'*) found[http_mode]=1 ;;
+                    *'mode=dns'*) found[dns_cert]=1 ;;
+                esac
+                ;;
+        esac
+        case "$line" in
+            *'requires tls certificate'*|*'failed to load tls certificate'*|*'tls required'*) found[tls]=1 ;;
+            *'address already in use'*) found[port]=1 ;;
+            *'unsupported protocol'*|*'unsupported transport'*|*'does not support transport'*|*xhttp*'use xray kernel'*) found[kernel]=1 ;;
+            *'status 401:'*|*'status 403:'*|*'status code: 401'*|*'status code: 403'*|*'status=401'*|*'status=403'*|*'http 401'*) found[auth]=1 ;;
+            *'status 404:'*|*'status code: 404'*|*'status=404'*) found[not_found]=1 ;;
+            *'no such host'*|*'temporary failure in name resolution'*) found[dns]=1 ;;
+            *'i/o timeout'*|*'context deadline exceeded'*|*'connection refused'*|*'no route to host'*) found[connect]=1 ;;
+            *'x509: certificate'*|*'certificate is valid for'*) found[x509]=1 ;;
+            *'permission denied'*|*'read-only file system'*) found[permission]=1 ;;
+            *'no space left on device'*) found[disk]=1 ;;
+            *'oom-kill'*|*'out of memory'*) found[memory]=1 ;;
+            *'failed to load config'*|*'failed to normalize initial config'*|*'yaml: unmarshal errors'*) found[config]=1 ;;
+            *'failed to start kernel'*) found[start]=1 ;;
+        esac
+        case "$line" in
+            'error '*|*' error '*|*'fatal:'*|*'panic:'*|*'failed with result'*) found[error]=1 ;;
         esac
     done <<< "$logs"
+
+    if (( ${#node_ids[@]} )); then log_warn "日志中退出的节点 ID：${node_ids[*]}。"; fi
+    if [[ ${found[restart]:-} || $scope == restart ]]; then
+        log_warn '检测到服务自动重启。一个节点启动失败可能中断同一服务里的其他节点。'
+        if [[ $scope == restart || $state != active ]]; then
+            log_info '若服务还在循环重启，可先选菜单 5 暂停整个服务，修好后再启动。'
+        fi
+    fi
     deadline=$(cert_retry_deadline <<< "$logs") || deadline=''
     if [[ -n $deadline ]]; then
-        log_warn "发现 Let’s Encrypt 限流记录，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
+        log_warn "Let’s Encrypt 拒绝签发（HTTP 429）。日志中的重试时间为 $(cert_retry_time "$deadline")。"
+        log_info '到时间前避免反复重启或申请。重试前先排除证书验证失败的原因。'
+    elif [[ ${found[rate]:-} ]]; then
+        log_warn 'ACME 签发被限流，日志未提供重试时间。请先排除验证失败的原因，并查看菜单 8 的最新日志。'
     fi
-    case "$acme" in
-        http_response)
-            log_warn 'ACME HTTP-01 验证收到了错误响应。请核对域名是否指向本机，以及 TCP 80 由谁处理。'
-            if command -v ss >/dev/null 2>&1; then
-                printf '%s\n' '本机 TCP 80 监听情况'
-                ss -H -l -n -p -t 'sport = :80' || log_warn '无法读取 TCP 80 监听。'
-            fi
-            log_info '如果 Nginx 正在使用 TCP 80，请核对验证路径的转发，或在 Xboard 改用 DNS 验证。'
-            ;;
-        other) log_warn '日志记录了证书申请或配置失败。请在菜单 8 查看具体错误，再核对证书域名和证书模式。' ;;
-    esac
-    if [[ -n $tls ]]; then
-        log_warn '日志记录了证书缺失或加载失败。若涉及故障节点，请用菜单 8 查看最新报错，并核对面板里的证书模式。'
+    if [[ ${found[http]:-} ]]; then
+        log_warn 'ACME HTTP-01 验证收到了错误响应或无法监听。请核对公网 DNS 是否指向本机，以及 TCP 80 由谁处理。'
     fi
-    if [[ $acme == http_response || ( $logs == *'mode=http'* && -n $acme$tls$deadline ) ]]; then
-        log_info '确认故障节点用 HTTP 证书模式后，可用菜单 18 检查 TCP 80。遇到限流请等到重试时间。'
+    if [[ ${found[http]:-} || ${found[http_mode]:-} ]]; then
+        if command -v ss >/dev/null 2>&1; then
+            printf '%s\n' '本机 TCP 80 监听情况'
+            ss -H -l -n -p -t 'sport = :80' || log_warn '无法读取 TCP 80 监听。'
+        fi
+        log_info '核对证书域名的 A/AAAA 记录和公网 TCP 80。若被 Nginx 占用，请检查验证路径。限流结束后可用菜单 18 检查 TCP 80 并重试。'
+    elif [[ ${found[dns_cert]:-} ]]; then
+        log_warn 'DNS 证书验证失败。请核对 DNS 服务商 API 权限和公网 _acme-challenge TXT 记录。'
+    elif [[ ${found[cert]:-} && -z $deadline ]]; then
+        log_warn '证书申请或配置失败。请在菜单 8 查看具体错误，再核对证书域名和证书模式。'
     fi
-    [[ -z $conflict ]] || log_warn '发现端口被占用的记录。请核对上方监听进程，以及各节点的服务端口是否重复。'
-    [[ -z $kernel ]] || log_warn '发现协议或传输方式可能与内核不匹配。VLESS XHTTP 请核对是否选了 Xray。'
-    [[ -z $panel ]] || log_warn '发现可能与面板鉴权有关的 HTTP 错误。请在 xb logs 核对来源，再检查面板地址、节点 ID 和 Token。'
-    if [[ -z $acme$tls$conflict$kernel$panel$deadline ]]; then
-        log_info '所查日志未发现常见错误。'
+    if [[ ${found[tls]:-} ]]; then
+        log_warn '证书缺失或加载失败。若内核同时报 TLS required，该入站无法启动。'
+        log_info '请在 Xboard 核对故障节点的证书配置。若使用已有证书文件，请检查证书和私钥是否存在、可读且匹配。'
+    elif [[ ${found[start]:-} ]]; then
+        log_warn '内核启动失败。请结合下面的提示和菜单 8 中 failed to start kernel 后的具体原因排查。'
+    fi
+    [[ ! ${found[port]:-} ]] || log_warn '端口被占用。请检查监听进程和节点服务端口是否重复。'
+    [[ ! ${found[kernel]:-} ]] || log_warn '协议或传输方式可能与内核不匹配。VLESS XHTTP 请核对是否选了 Xray。'
+    [[ ! ${found[auth]:-} ]] || log_warn '出现可能与面板鉴权有关的 HTTP 401/403。请在菜单 8 确认报错来自面板，再核对地址、节点 ID 和 Token。'
+    [[ ! ${found[not_found]:-} ]] || log_warn '出现 HTTP 404。若来自面板请求，请检查面板地址、反向代理路径和节点 ID。'
+    [[ ! ${found[dns]:-} ]] || log_warn '日志记录了域名解析失败。请结合菜单 8 确认失败域名，再核对本机 DNS。'
+    [[ ! ${found[connect]:-} ]] || log_warn '日志记录了连接超时、拒绝或不可达。请在菜单 8 确认失败地址，再检查服务和网络。'
+    [[ ! ${found[x509]:-} ]] || log_warn 'TLS 证书校验失败。请检查报错连接的域名、系统时间、证书有效期及证书链。'
+    [[ ! ${found[permission]:-} ]] || log_warn '日志记录了权限拒绝或文件系统只读。请从菜单 8 确认错误路径，再检查权限和挂载状态。'
+    [[ ! ${found[disk]:-} ]] || log_warn '磁盘空间不足。请检查磁盘容量及 inode 使用情况。'
+    [[ ! ${found[memory]:-} ]] || log_warn '日志记录了内存不足或 OOM。请查看主机内存和服务的内存限制。'
+    [[ ! ${found[config]:-} ]] || log_warn '配置读取或解析失败。请在菜单 8 核对具体字段，优先从上次可用配置恢复。'
+    if [[ -z $deadline && ${#found[@]} == 0 && ${#node_ids[@]} == 0 && $scope != restart ]]; then
+        log_info '所查日志未发现常见错误。连接仍失败时，请检查下方的本机监听，再用客户端从公网测试。'
+    elif [[ ${found[error]:-} ]]; then
+        log_info '可从菜单 8 查看完整报错，以确认对应节点和是否仍在报错。分享前请遮住 Token、密钥和验证链接。'
     fi
 }
 
@@ -1322,7 +1399,9 @@ node_doctor() {
     else
         log_warn '未找到 xbctl。请检查 Xboard-Node 是否已安装。'
     fi
-    if node_type=$(prompt_node_type '只看日志提示'); then
+    doctor_logs "$state"
+    printf '\n本机端口检查\n'
+    if node_type=$(prompt_node_type '跳过端口检查'); then
         proto=${NODE_TYPE_LISTEN[node_type]}
         log_info "检查 ${NODE_TYPE_LABELS[node_type]}"
         if [[ $proto == choose ]]; then
@@ -1354,7 +1433,6 @@ node_doctor() {
             done
         fi
     fi
-    doctor_logs "$state"
 }
 
 node_config_menu() {

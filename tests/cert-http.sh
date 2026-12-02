@@ -17,7 +17,10 @@ printf 'fixture\n' > "$NODE_CONFIG"
 fixture_invocation=0123456789abcdef0123456789abcdef
 systemctl() {
     case "$1" in
-        is-active) return 0 ;;
+        is-active)
+            if [[ ${*: -1} == nginx.service ]]; then return "${mock_nginx_unit:-0}"; fi
+            return 0
+            ;;
         show) printf '%s\n' "$fixture_invocation" ;;
         stop)
             if [[ $2 == "$NODE_SERVICE" ]]; then printf 'stop node\n' >> "$tmp/actions";
@@ -49,13 +52,17 @@ cert_http_retry > "$tmp/screen" 2>&1 </dev/null
 [[ ! -s $tmp/actions ]]
 if mock_owner=apache2 cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
 [[ ! -s $tmp/actions ]]
+if mock_nginx_unit=3 cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
+[[ ! -s $tmp/actions ]]
+report=$(cat "$tmp/screen")
+[[ $report == *'宝塔'*'软件商店 → 已安装 → Nginx → 设置'*'重新选 18'* ]]
 if mock_lock=1 cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
 [[ ! -s $tmp/actions ]]
 mock_limit='HTTP 429 urn:ietf:params:acme:error:rateLimited, retry after 2026-12-02 22:22:39 UTC'
 if mock_recent_logs=$mock_limit cert_http_retry > "$tmp/screen" 2>&1 <<< 1; then exit 1; fi
 [[ ! -s $tmp/actions && $(cat "$tmp/screen") == *'2026-12-03 06:22:39（北京时间），还需 2 分 39 秒'* ]]
 report=$(mock_recent_logs=$mock_limit doctor_logs)
-[[ $report == *'发现 Let’s Encrypt 限流记录'*'06:22:39（北京时间）'* ]]
+[[ $report == *'Let’s Encrypt 拒绝签发（HTTP 429）'*'06:22:39（北京时间）'* ]]
 for cert_error in "$mock_limit" 'ERROR failed to apply runtime cert config'; do
     : > "$tmp/actions"
     if mock_current_logs=$cert_error cert_http_retry > "$tmp/screen" 2>&1 <<< ''; then exit 1; fi
