@@ -5,11 +5,13 @@ set -Eeuo pipefail
 # 复用 Xboard-Node 官方安装器和 xbctl，不修改节点核心逻辑。
 
 readonly APP_NAME="xb"
-readonly INSTALLER_URL="https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh"
+readonly INSTALLER_URL="${XB_INSTALLER_URL:-https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh}"
+readonly SCRIPT_URL="${XB_SCRIPT_URL:-https://raw.githubusercontent.com/olamadan/xbnode/main/xb}"
 readonly CONFIG_DIR="/etc/xbnode"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
-readonly DEFAULT_KERNEL="singbox"
+readonly DEFAULT_KERNEL_DEFAULT="singbox"
+readonly SCRIPT_VERSION="0.2.0"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -38,6 +40,7 @@ xb - V2bX 风格的 Xboard-Node 管理器
   xb stop                    停止服务
   xb start                   启动服务
   xb update                  升级 Xboard-Node
+  xb update-script           从 GitHub 更新 xb 管理脚本
   xb config                  查看当前配置提示
   xb uninstall               卸载并保留配置
   xb uninstall --purge       卸载并删除本工具配置
@@ -86,7 +89,7 @@ load_config() {
     PANEL_URL=""
     PANEL_TOKEN=""
     DEFAULT_NODE_ID=""
-    DEFAULT_KERNEL="$DEFAULT_KERNEL"
+    DEFAULT_KERNEL="$DEFAULT_KERNEL_DEFAULT"
     if [ -f "$CONFIG_FILE" ]; then
         # shellcheck disable=SC1090
         . "$CONFIG_FILE"
@@ -102,7 +105,7 @@ save_config() {
 PANEL_URL=$(shell_quote "$PANEL_URL")
 PANEL_TOKEN=$(shell_quote "$PANEL_TOKEN")
 DEFAULT_NODE_ID=$(shell_quote "${DEFAULT_NODE_ID:-}")
-DEFAULT_KERNEL=$(shell_quote "${DEFAULT_KERNEL:-$DEFAULT_KERNEL}")
+DEFAULT_KERNEL=$(shell_quote "${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}")
 EOF
     mv -f "$tmp" "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
@@ -167,7 +170,7 @@ prepare_settings() {
     [ -n "$PANEL_TOKEN" ] || { log_error "Token 不能为空"; return 1; }
     DEFAULT_NODE_ID=$(prompt_value "节点 ID" "${DEFAULT_NODE_ID:-}")
     validate_node_id "$DEFAULT_NODE_ID"
-    DEFAULT_KERNEL=$(prompt_value "内核 singbox/xray" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL}")
+    DEFAULT_KERNEL=$(prompt_value "内核 singbox/xray" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}")
     validate_kernel "$DEFAULT_KERNEL"
     save_config
 }
@@ -260,7 +263,7 @@ update_node() {
     require_base_commands
     load_config
     [ -n "${PANEL_URL:-}" ] || { log_error "没有保存的配置，请先运行 xb install"; exit 1; }
-    run_official_installer upgrade "$PANEL_URL" "$PANEL_TOKEN" "${DEFAULT_NODE_ID:-1}" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL}"
+    run_official_installer upgrade "$PANEL_URL" "$PANEL_TOKEN" "${DEFAULT_NODE_ID:-1}" "${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}"
     log_info "升级完成"
 }
 
@@ -270,7 +273,7 @@ show_config_hint() {
     echo "配置文件: $CONFIG_FILE"
     echo "面板地址: ${PANEL_URL:-未设置}"
     echo "默认节点: ${DEFAULT_NODE_ID:-未设置}"
-    echo "默认内核: ${DEFAULT_KERNEL:-$DEFAULT_KERNEL}"
+    echo "默认内核: ${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}"
     echo "Token: ${PANEL_TOKEN:+已保存}"
 }
 
@@ -300,32 +303,119 @@ if [ "$purge" -eq 1 ]; then
     log_info "卸载完成"
 }
 
+show_menu_status() {
+    local state="未安装"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xboard-node.service 2>/dev/null; then
+        state="运行中"
+    elif [ -f /etc/systemd/system/xboard-node.service ]; then
+        state="已安装，未运行"
+    fi
+    printf '当前状态: %s\n' "$state"
+    if [ -f "$CONFIG_FILE" ]; then
+        load_config
+        printf '面板地址: %s\n' "${PANEL_URL:-未设置}"
+        printf '默认节点: %s\n' "${DEFAULT_NODE_ID:-未设置}"
+        printf '默认内核: %s\n' "${DEFAULT_KERNEL:-$DEFAULT_KERNEL_DEFAULT}"
+    fi
+}
+
+pause_menu() {
+    local ignored
+    printf '\n按回车返回主菜单: '
+    read -r ignored || true
+}
+
+manage_service() {
+    local action="$1"
+    require_root
+    require_command systemctl
+    case "$action" in
+        enable) systemctl enable xboard-node.service; log_info "已设置开机自启" ;;
+        disable) systemctl disable xboard-node.service; log_info "已取消开机自启" ;;
+        *) service_action "$action" ;;
+    esac
+}
+
+update_script() {
+    require_root
+    require_command curl
+    require_command bash
+    local target="${XB_TARGET:-/usr/local/bin/xb}"
+    local tmp
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' RETURN
+    log_step "下载 xb 最新版本"
+    if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$SCRIPT_URL" -o "$tmp"; then
+        log_error "下载更新失败"
+        return 1
+    fi
+    if ! bash -n "$tmp"; then
+        log_error "远程脚本语法检查失败，已取消更新"
+        return 1
+    fi
+    install -m 755 "$tmp" "$target"
+    log_info "管理脚本已更新到最新版本"
+    log_info "当前文件: $target"
+}
+show_version() {
+    echo "xb 管理脚本版本: $SCRIPT_VERSION"
+    if [ -x /usr/local/bin/xboard-node ]; then
+        echo "Xboard-Node: 已安装"
+    else
+        echo "Xboard-Node: 未安装"
+    fi
+}
+
 menu() {
     while true; do
+        clear 2>/dev/null || true
+        printf '%b\n' "${CYAN}============================================================${NC}"
+        printf '%b xb  Xboard-Node 后端管理脚本%b\n' "$BOLD" "$NC"
+        printf '%b\n' "${CYAN}============================================================${NC}"
+        echo "  0. 修改配置并安装/重配置节点"
+        echo "------------------------------------------------------------"
+        echo "  1. 安装 Xboard-Node"
+        echo "  2. 更新 Xboard-Node"
+        echo "  3. 卸载 Xboard-Node"
+        echo "------------------------------------------------------------"
+        echo "  4. 启动服务"
+        echo "  5. 停止服务"
+        echo "  6. 重启服务"
+        echo "  7. 查看服务状态"
+        echo "  8. 查看服务日志"
+        echo "  9. 设置开机自启"
+        echo "  10. 取消开机自启"
+        echo "------------------------------------------------------------"
+        echo "  11. 查看已绑定节点"
+        echo "  12. 添加节点"
+        echo "  13. 查看保存的配置"
+        echo "  14. 查看版本"
+        echo "  15. 从 GitHub 更新管理脚本"
+        echo "------------------------------------------------------------"
+        echo "  20. 退出"
         echo
-        printf '%b%s%b\n' "$BOLD" "xb 管理菜单" "$NC"
-        echo "1) 安装或重新配置节点"
-        echo "2) 添加节点"
-        echo "3) 查看节点列表"
-        echo "4) 查看状态"
-        echo "5) 查看日志"
-        echo "6) 重启服务"
-        echo "7) 升级"
-        echo "8) 卸载"
-        echo "0) 退出"
-        local choice
-        read -r -p "请选择 [0-8]: " choice
+        show_menu_status
+        echo
+        read -r -p "请输入选择 [0-20]: " choice
         case "$choice" in
-            1) install_node ;;
-            2) add_node ;;
-            3) service_action list ;;
-            4) service_action status ;;
-            5) service_action logs ;;
-            6) service_action restart ;;
-            7) update_node ;;
-            8) uninstall_node ;;
-            0) exit 0 ;;
-            *) log_warn "无效选择" ;;
+            0) install_node; pause_menu ;;
+            1) install_node; pause_menu ;;
+            2) update_node; pause_menu ;;
+            3) uninstall_node; pause_menu ;;
+            4) manage_service start; pause_menu ;;
+            5) manage_service stop; pause_menu ;;
+            6) manage_service restart; pause_menu ;;
+            7) manage_service status; pause_menu ;;
+            8) manage_service logs ;;
+            9) manage_service enable; pause_menu ;;
+            10) manage_service disable; pause_menu ;;
+            11) manage_service list; pause_menu ;;
+            12) add_node; pause_menu ;;
+            13) show_config_hint; pause_menu ;;
+            14) show_version; pause_menu ;;
+            15) update_script; pause_menu ;;
+            20) exit 0 ;;
+            *) log_warn "请输入正确的数字 [0-20]"; pause_menu ;;
         esac
     done
 }
@@ -334,10 +424,14 @@ main() {
     local command="${1:-menu}"
     case "$command" in
         install) shift; install_node "$@" ;;
-        add-node|add_node) add_node ;;
-        list|status|logs|start|stop|restart) service_action "$command" ;;
+        add-node|add_node|addnode) add_node ;;
+        list) manage_service list ;;
+        status|logs|log|start|stop|restart) if [ "$command" = "log" ]; then manage_service logs; else manage_service "$command"; fi ;;
+        enable|disable) manage_service "$command" ;;
         update|upgrade) update_node ;;
         config) show_config_hint ;;
+        version) show_version ;;
+        update-script|updatescript|update_shell) update_script ;;
         uninstall) shift; uninstall_node "$@" ;;
         help|-h|--help) usage ;;
         menu) menu ;;
