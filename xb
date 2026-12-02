@@ -11,7 +11,7 @@ readonly CONFIG_DIR="/etc/xbnode"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.0"
+readonly SCRIPT_VERSION="0.3.1"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -381,7 +381,13 @@ firewall_detect() {
         1:0) FIREWALL=ufw ;;
         0:1) FIREWALL=firewalld ;;
         1:1) log_error 'UFW 和 firewalld 同时运行，请先确认由哪个防火墙管理入站规则。'; return 1 ;;
-        *) log_error '未检测到运行中的 UFW 或 firewalld。'; return 1 ;;
+        0:0)
+            if ! command -v iptables >/dev/null 2>&1; then
+                log_error '未检测到 UFW、firewalld 或 iptables。'
+                return 1
+            fi
+            FIREWALL=iptables
+            ;;
     esac
 }
 
@@ -390,6 +396,7 @@ port_input() {
     while true; do
         read -r -p "$prompt（回车取消）: " PORT_INPUT || return 1
         [[ -n $PORT_INPUT ]] || return 1
+        PORT_INPUT=${PORT_INPUT/:/-}
         if [[ $PORT_INPUT =~ ^([1-9][0-9]{0,4})(-([1-9][0-9]{0,4}))?$ ]]; then
             first=${BASH_REMATCH[1]}
             last=${BASH_REMATCH[3]:-$first}
@@ -448,6 +455,10 @@ firewalld_change() {
 firewall_port() {
     local action="$1" protocol ports label='放行'
     [[ $action == add ]] || label='撤销放行'
+    if [[ $FIREWALL == iptables ]]; then
+        log_warn '此模式只管理 Hy2 跳跃。放行端口请使用服务器现有的防火墙配置。'
+        return 1
+    fi
     read -r -p '协议 [1=TCP，2=UDP，回车取消]: ' protocol || return 1
     case "$protocol" in
         1) protocol=tcp ;; 2) protocol=udp ;; '') return 0 ;;
@@ -493,10 +504,41 @@ firewalld_hop_conflicts() {
     done
 }
 
+iptables_hop() (
+    local action="$1" listener="$2" range="$3" label="$4" status lock_fd
+    local -a nat=(-w 5 -t nat)
+    local -a rule=(PREROUTING -p udp --dport "${range/-/:}" -j REDIRECT --to-ports "$listener")
+    if [[ $action == add ]]; then
+        printf '%s\n' '现有 IPv4 NAT 入站规则，请确认跳跃范围未被占用。'
+        iptables "${nat[@]}" -S PREROUTING || return 1
+    fi
+    firewall_confirm "确认${label} IPv4 UDP ${range} → 本机 $listener（所有入口，仅当前运行规则）？" || return 0
+
+    # Lock the check and update together across concurrent xb sessions.
+    exec {lock_fd}>/run/lock/xb-iptables.lock || return 1
+    if ! flock -x -w 5 "$lock_fd"; then
+        log_error '无法锁定 iptables 操作，请确认 flock 可用，或稍后重试。'
+        return 1
+    fi
+    iptables "${nat[@]}" -S PREROUTING >/dev/null || return 1
+    if iptables "${nat[@]}" -C "${rule[@]}" 2>/dev/null; then status=0; else status=$?; fi
+    if (( status > 1 )); then
+        log_error '无法检查 iptables 跳跃规则。'
+        return 1
+    fi
+    case "$action:$status" in
+        add:0) log_info '这条跳跃规则已存在。'; return 0 ;;
+        remove:1) log_info '没有找到完全匹配的跳跃规则。'; return 0 ;;
+        add:1) iptables "${nat[@]}" -A "${rule[@]}" || return 1 ;;
+        remove:0) iptables "${nat[@]}" -D "${rule[@]}" || return 1 ;;
+    esac
+    log_info '跳跃规则操作完成。重启后以系统原有的防火墙加载配置为准。'
+)
+
 firewall_hop() {
     local action="$1" listener range first last rule label='添加'
-    if [[ $FIREWALL != firewalld ]]; then
-        log_warn '端口跳跃由 firewalld 管理。当前 UFW 可在此菜单放行 UDP 监听端口。'
+    if [[ $FIREWALL != firewalld ]] && ! command -v iptables >/dev/null 2>&1; then
+        log_error '缺少 iptables，无法设置 Hy2 跳跃。'
         return 1
     fi
     [[ $action == add ]] || label='撤销'
@@ -506,6 +548,10 @@ firewall_hop() {
     port_input '公网 UDP 跳跃范围（例如 20000-20020）' || return 0
     range=$PORT_INPUT
     if [[ $range != *-* ]]; then log_error '请填写至少包含两个端口的范围。'; return 1; fi
+    if [[ $FIREWALL != firewalld ]]; then
+        iptables_hop "$action" "$listener" "$range" "$label"
+        return $?
+    fi
     first=${range%-*}
     last=${range#*-}
     if (( listener >= first && listener <= last )); then
@@ -523,7 +569,13 @@ firewall_hop() {
 
 firewall_show() {
     if [[ $FIREWALL == ufw ]]; then
-        ufw status numbered
+        ufw status numbered || return 1
+        if command -v iptables >/dev/null 2>&1; then
+            printf '\nIPv4 NAT 入站规则\n'
+            iptables -w 5 -t nat -S PREROUTING
+        fi
+    elif [[ $FIREWALL == iptables ]]; then
+        iptables -w 5 -t nat -S PREROUTING
     else
         firewalld_zone || return 1
         firewall-cmd --zone="$FW_ZONE" --list-all || return 1
@@ -538,11 +590,14 @@ ports_menu() (
     local choice
     while true; do
         printf '\n端口管理 · %s\n' "$FIREWALL"
-        printf '%s\n' '  1. 查看现有规则' '  2. 放行 TCP/UDP 端口' '  3. 撤销端口放行'
-        if [[ $FIREWALL == firewalld ]]; then
+        printf '%s\n' '  1. 查看现有规则'
+        if [[ $FIREWALL != iptables ]]; then
+            printf '%s\n' '  2. 放行 TCP/UDP 端口' '  3. 撤销端口放行'
+        fi
+        if [[ $FIREWALL == firewalld ]] || command -v iptables >/dev/null 2>&1; then
             printf '%s\n' '  4. 添加 Hy2 端口跳跃' '  5. 撤销 Hy2 端口跳跃'
         else
-            printf '%s\n' '  当前 UFW 仅支持端口放行。'
+            printf '%s\n' '  当前缺少 iptables，菜单仅支持端口放行。'
         fi
         printf '%s\n' '  0. 返回'
         read -r -p '请输入选择: ' choice || return 0

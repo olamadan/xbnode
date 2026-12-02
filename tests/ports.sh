@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
-source <(sed '$d' xb)
-require_root() { :; }
-
 log=$(mktemp)
-trap 'rm -f -- "$log"' EXIT
+mock_lock_file=$(mktemp)
+trap 'rm -f -- "$log" "$mock_lock_file"' EXIT
+source <(sed -e '$d' -e 's@/run/lock/xb-iptables.lock@"$mock_lock_file"@' xb)
+require_root() { :; }
 ufw() {
     if [[ $* == status ]]; then printf 'Status: active\n'; return 0; fi
     printf '%s\n' "$*" >> "$log"
@@ -43,4 +43,37 @@ if grep -q -- '--add-forward-port' "$log"; then exit 1; fi
 : > "$log"
 mock_state=0 mock_persist_rc=1 ports_menu <<< $'4\n41866\n20000-20020\n\ny\n0'
 grep -Fxq -- '--zone=public --remove-forward-port=port=20000-20020:proto=udp:toport=41866' "$log"
+ufw() { [[ $* == status ]] && printf 'Status: active\n'; }
+flock() { return "${mock_lock_status:-0}"; }
+iptables() {
+    printf '%s\n' "$*" >> "$log"
+    case "$*" in
+        *'-S PREROUTING') return "${mock_nat_status:-0}" ;;
+        *'-C PREROUTING'*) return "${mock_check_status:-1}" ;;
+        *'-A PREROUTING'*) return "${mock_add_status:-0}" ;;
+    esac
+}
+rule='PREROUTING -p udp --dport 50000:51000 -j REDIRECT --to-ports 50000'
+: > "$log"
+ports_menu <<< $'4\n50000\n50000:51000\ny\n0'
+grep -Fxq -- "-w 5 -t nat -A $rule" "$log"
+: > "$log"
+mock_check_status=0 ports_menu <<< $'4\n50000\n50000-51000\ny\n0'
+if grep -q -- ' -A ' "$log"; then exit 1; fi
+: > "$log"
+ports_menu <<< $'4\n50000\n50000:51000\nn\n0'
+if grep -q -- ' -A ' "$log"; then exit 1; fi
+mock_check_status=0 ports_menu <<< $'5\n50000\n50000:51000\ny\n0'
+grep -Fxq -- "-w 5 -t nat -D $rule" "$log"
+unset -f ufw
+: > "$log"
+ports_menu <<< $'4\n50000\n50000-51000\ny\n0'
+grep -Fxq -- "-w 5 -t nat -A $rule" "$log"
+: > "$log"
+mock_check_status=4 ports_menu <<< $'4\n50000\n50000-51000\ny\n0'
+if grep -q -- ' -A ' "$log"; then exit 1; fi
+: > "$log"
+mock_lock_status=1 ports_menu <<< $'4\n50000\n50000-51000\ny\n0'
+if grep -q -- ' -C ' "$log"; then exit 1; fi
+if mock_add_status=1 FIREWALL=iptables firewall_hop add <<< $'50000\n50000:51000\ny'; then exit 1; fi
 printf '端口管理模拟测试通过\n'
