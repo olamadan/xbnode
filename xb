@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.9"
+readonly SCRIPT_VERSION="0.3.10"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -1062,11 +1062,29 @@ cert_http_retry() (
 )
 
 doctor_logs() {
-    local logs line acme='' tls='' conflict='' kernel='' panel='' deadline
-    printf '\n最近 30 分钟的服务日志提示（整个服务，最多 200 行）\n'
-    if ! command -v journalctl >/dev/null 2>&1 ||
-        ! logs=$(journalctl -u "$NODE_SERVICE" -b --since '30 minutes ago' -n 200 --no-pager -o cat 2>/dev/null); then
+    local state="${1:-}" invocation logs line acme='' tls='' conflict='' kernel='' panel='' deadline
+    local -a journal_args=(-u "$NODE_SERVICE" -b --since '30 minutes ago' -n 200 --no-pager -o cat)
+    if [[ $state == active ]]; then
+        printf '\n本次启动的日志（最近 30 分钟，最多 200 行，包含此服务的所有节点）\n'
+        if ! invocation=$(systemctl show -p InvocationID --value "$NODE_SERVICE" 2>/dev/null) ||
+            [[ ! $invocation =~ ^[a-fA-F0-9]{32}$ || $invocation == 00000000000000000000000000000000 ]]; then
+            log_warn '无法确认本次启动的日志范围，可用 xb logs 查看。'
+            return
+        fi
+        journal_args+=("_SYSTEMD_INVOCATION_ID=$invocation")
+    else
+        printf '\n近期历史日志（最近 30 分钟，最多 200 行，包含此服务的所有节点）\n'
+    fi
+    if ! command -v journalctl >/dev/null 2>&1 || ! logs=$(journalctl "${journal_args[@]}" 2>/dev/null); then
         log_warn '无法读取日志，可运行 xb logs 查看。'
+        return
+    fi
+    if [[ $state == active && $(systemctl show -p InvocationID --value "$NODE_SERVICE" 2>/dev/null) != "$invocation" ]]; then
+        log_warn '查询时服务已重新启动，请重新打开节点诊断。'
+        return
+    fi
+    if [[ -z $logs || $logs == "-- No entries --" ]]; then
+        log_info '该范围内暂无服务日志。'
         return
     fi
     while IFS= read -r line; do
@@ -1084,33 +1102,40 @@ doctor_logs() {
             *'status 401:'*|*'status 403:'*|*'status code: 401'*|*'status code: 403'*|*'status=401'*|*'status=403'*|*'http 401'*) panel=1 ;;
         esac
     done <<< "$logs"
-    if deadline=$(cert_retry_deadline <<< "$logs"); then
-        log_warn "发现 Let’s Encrypt 限流记录，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
+    deadline=$(cert_retry_deadline <<< "$logs") || deadline=''
+    if [[ $state == active ]]; then
+        if [[ -n $acme$tls$deadline ]]; then
+            log_info '本次启动的日志中有证书异常记录。节点目前能连接的话，可以忽略这条记录。'
+        fi
+    else
+        if [[ -n $deadline ]]; then
+            log_warn "发现 Let’s Encrypt 限流记录，日志给出的最早重试时间为 $(cert_retry_time "$deadline")。"
+        fi
+        case "$acme" in
+            http_response)
+                log_warn 'ACME HTTP-01 验证收到了错误响应。请核对域名是否指向本机，以及 TCP 80 由谁处理。'
+                if command -v ss >/dev/null 2>&1; then
+                    printf '%s\n' '本机 TCP 80 监听情况'
+                    ss -H -l -n -p -t 'sport = :80' || log_warn '无法读取 TCP 80 监听。'
+                fi
+                log_info '如果 Nginx 正在使用 TCP 80，请核对验证路径的转发，或在 Xboard 改用 DNS 验证。'
+                ;;
+            other) log_warn '发现证书签发失败。请在 xb logs 查看具体错误，再核对证书域名和验证方式。' ;;
+        esac
+        if [[ -n $acme || -n $tls ]]; then log_info 'HTTP 模式可用菜单 18 检查 TCP 80 并重试证书。'; fi
+        [[ -z $tls ]] || log_warn '发现缺少或加载证书失败的记录。请在 Xboard 检查 Hy2 证书设置和 SNI，证书可用后刷新订阅。'
     fi
-    case "$acme" in
-        http_response)
-            log_warn 'ACME HTTP-01 验证收到了错误响应。请核对域名是否指向本机，以及 TCP 80 由谁处理。'
-            if command -v ss >/dev/null 2>&1; then
-                printf '%s\n' '本机 TCP 80 监听情况'
-                ss -H -l -n -p -t 'sport = :80' || log_warn '无法读取 TCP 80 监听。'
-            fi
-            log_info '如果 Nginx 正在使用 TCP 80，请核对验证路径的转发，或在 Xboard 改用 DNS 验证。'
-            ;;
-        other) log_warn '发现证书签发失败。请在 xb logs 查看具体错误，再核对证书域名和验证方式。' ;;
-    esac
-    if [[ -n $acme || -n $tls ]]; then log_info 'HTTP 模式可用菜单 18 检查 TCP 80 并重试证书。'; fi
-    [[ -z $tls ]] || log_warn '发现缺少或加载证书失败的记录。请在 Xboard 检查 Hy2 证书设置和 SNI，证书可用后刷新订阅。'
     [[ -z $conflict ]] || log_warn '发现端口被占用的记录。请核对上方监听进程，以及各节点的服务端口是否重复。'
     [[ -z $kernel ]] || log_warn '发现协议或传输方式可能与内核不匹配。VLESS XHTTP 请核对是否选了 Xray。'
     [[ -z $panel ]] || log_warn '发现可能与面板鉴权有关的 HTTP 错误。请在 xb logs 核对来源，再检查面板地址、节点 ID 和 Token。'
-    if [[ -z $acme$tls$conflict$kernel$panel ]]; then
-        log_info '这段日志里没有发现可识别的常见错误。可在客户端重试连接，再用 xb logs 查看。'
+    if [[ -z $acme$tls$conflict$kernel$panel$deadline ]]; then
+        log_info '所查日志未发现常见错误。'
     fi
 }
 
 node_doctor() {
     require_root
-    local node_type choice port proto state
+    local node_type choice port proto state=''
     printf '\n节点诊断\n'
     if command -v systemctl >/dev/null 2>&1; then
         state=$(systemctl is-active "$NODE_SERVICE" 2>/dev/null) || true
@@ -1160,8 +1185,7 @@ node_doctor() {
             done
         fi
     fi
-    doctor_logs
-    log_info '公网连通性可用手机流量测试。若 v2rayNG 显示 tls insecure，请在证书生效后关闭 Xboard 的允许不安全连接，再刷新订阅。'
+    doctor_logs "$state"
 }
 
 menu() {
