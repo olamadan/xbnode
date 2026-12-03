@@ -20,7 +20,7 @@ readonly NODE_UNIT="/etc/systemd/system/$NODE_SERVICE"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.env"
 readonly LOCK_FILE="${CONFIG_DIR}/.lock"
 readonly DEFAULT_KERNEL_DEFAULT="singbox"
-readonly SCRIPT_VERSION="0.3.14"
+readonly SCRIPT_VERSION="0.3.15"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -182,13 +182,13 @@ prompt_secret() {
 
 # Indexes match the menu numbers. Variable transports are selected at diagnosis time.
 readonly -a NODE_TYPE_LABELS=(
-    [1]='Hy2' [2]='VLESS（含 REALITY）' [3]='VMess' [4]='Trojan' [5]='Shadowsocks'
-    [6]='Hysteria v1' [7]='TUIC' [8]='Naive' [9]='SOCKS' [10]='HTTP'
-    [11]='AnyTLS' [12]='Mieru' [13]='VLESS XHTTP'
+    [1]='Hysteria 2（Hy2）' [2]='VLESS' [3]='VMess' [4]='Trojan' [5]='Shadowsocks'
+    [6]='Hysteria 1（v1）' [7]='TUIC' [8]='Naive' [9]='SOCKS' [10]='HTTP'
+    [11]='AnyTLS' [12]='Mieru'
 )
 readonly -a NODE_TYPE_LISTEN=(
     [1]=u [2]=t [3]=t [4]=t [5]=choose [6]=u [7]=u [8]=choose
-    [9]=choose [10]=t [11]=t [12]=choose [13]=t
+    [9]=choose [10]=t [11]=t [12]=choose
 )
 
 prompt_node_type() {
@@ -202,27 +202,26 @@ prompt_node_type() {
         IFS= read -r choice || return 1
         case "$choice" in
             0|'') return 1 ;;
-            [1-9]|1[0-3]) printf '%s' "$choice"; return 0 ;;
+            [1-9]|1[0-2]) printf '%s' "$choice"; return 0 ;;
             *) log_warn '请选择列表中的数字。' >&2 ;;
         esac
     done
 }
 
-# Hy2 和 Hysteria v1 共用面板类型。XHTTP 是 VLESS 的传输方式。
+# Hysteria 1 and 2 share the same panel type.
 readonly -a NODE_PANEL_TYPES=( [1]=hysteria [2]=vless [3]=vmess [4]=trojan [5]=shadowsocks
-    [6]=hysteria [7]=tuic [8]=naive [9]=socks [10]=http [11]=anytls [12]=mieru [13]=vless )
+    [6]=hysteria [7]=tuic [8]=naive [9]=socks [10]=http [11]=anytls [12]=mieru )
 
 prompt_protocol_kernel() {
     local protocol="$1" preferred="$2" default=1 choice
-    if [[ $protocol == 2 || $protocol == 13 ]]; then
-        log_info '要用 REALITY，请在 Xboard 编辑该 VLESS 节点，将「安全性」设为 Reality。这里选择运行内核。' >&2
-    fi
     case "$protocol" in
-        13) printf xray; return 0 ;;
-        2|3|4|5|9|10) ;;
+        2)
+            log_info 'VLESS 的传输方式、REALITY 和流控在 Xboard 设置。XHTTP 请选择 Xray。' >&2
+            default=2
+            ;;
+        3|4|5|9|10) [[ $preferred != xray ]] || default=2 ;;
         *) printf singbox; return 0 ;;
     esac
-    [[ $preferred != xray ]] || default=2
     printf '%s\n' '  1. sing-box' '  2. Xray' '  0. 返回' >&2
     while true; do
         printf '选择内核 [默认 %s]: ' "$default" >&2
@@ -451,7 +450,7 @@ add_node() {
     while protocol=$(prompt_node_type '完成添加'); do
         kernel=$(prompt_protocol_kernel "$protocol" "$DEFAULT_KERNEL") || break
         node_id=$(prompt_value '要添加的节点 ID' '' validate_node_id) || break
-        if ! confirm_action "添加节点 $node_id（${NODE_TYPE_LABELS[protocol]} / $kernel）？"; then break; fi
+        confirm_action "添加节点 $node_id（${NODE_TYPE_LABELS[protocol]} / $kernel）？" 1 || continue
         if add_node_binding "$node_id" "$kernel" "${NODE_PANEL_TYPES[protocol]}"; then
             added=$((added + 1))
             log_info "节点 $node_id 已添加。"

@@ -84,14 +84,19 @@ report=$(mock_logs='ERROR panic: fixture-secret' node_doctor 2>&1 <<< 0)
 [[ $report == *'菜单 8 查看完整报错'* && $report != *fixture-secret* && $report != *'所查日志未发现常见错误'* ]]
 
 # Exercise the same menu numbers on both the installer and diagnostics.
-for node_type in {1..13}; do
+for node_type in {1..12}; do
     selected_kernel=$(prompt_protocol_kernel "$node_type" singbox 2>/dev/null <<< '')
-    if [[ $node_type == 13 ]]; then
+    if [[ $node_type == 2 ]]; then
         [[ $selected_kernel == xray ]]
     else
         [[ $selected_kernel == singbox ]]
     fi
     case "$node_type" in
+        2)
+            report=$(node_doctor 2>&1 <<< $'2\n443')
+            [[ $report == *'1. Hysteria 2（Hy2）'*'2. VLESS'*'未监听 443/TCP'* ]]
+            [[ $report != *'VLESS 传输方式'* && $report != *'13. VLESS'* ]]
+            ;;
         1|6|7)
             report=$(node_doctor 2>&1 <<< "$node_type"$'\n11645')
             [[ $report == *'正在监听 11645/UDP'* ]]
@@ -107,5 +112,6 @@ for node_type in {1..13}; do
     esac
     if [[ $node_type != 1 ]]; then [[ $report != *'启用了 Hy2 跳跃'* ]]; fi
 done
-[[ $(prompt_protocol_kernel 2 xray 2>/dev/null <<< '') == xray ]]
+[[ $(prompt_node_type '退出' 2>/dev/null <<< $'13\n2') == 2 ]]
+[[ $(prompt_protocol_kernel 2 xray 2>/dev/null <<< 1) == singbox ]]
 printf '节点诊断模拟测试通过\n'

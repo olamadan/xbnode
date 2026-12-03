@@ -114,7 +114,7 @@ cmp <(printf 'stop\nstart\nstop\n') "$tmp/actions"
 
 # Successful replacement handles duplicates and can switch panels mid-wizard.
 : > "$tmp/actions"
-rebuild_config > "$tmp/screen" 2>&1 <<< $'1\n\n10\n\n1\n\n10\n2\n2\n2\nhttps://other.example.com\nfixture-new-secret\n11\nn\n'
+rebuild_config > "$tmp/screen" 2>&1 <<< $'1\n\n10\n\n1\n\n10\n2\n\n2\nhttps://other.example.com\nfixture-new-secret\n11\nn\n'
 grep -Fq '已加入本次配置' "$tmp/screen"
 grep -Fq '该面板的节点 10 已加入本次配置' "$tmp/screen"
 grep -Fq '已生成全部节点配置' "$tmp/screen"

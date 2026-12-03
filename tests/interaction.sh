@@ -56,7 +56,8 @@ if update_node >/dev/null 2>&1; then exit 1; fi
 if grep -Fq '面板地址' "$tmp/screen"; then exit 1; fi
 install_node <<< $'y\n0' >/dev/null 2>&1
 [[ ! -e $NODE_CONFIG && ! -e $tmp/installs ]]
-if mock_install_status=1 install_node <<< $'y\n13\nhttps://panel.example.org\n33\nnew-token' >/dev/null 2>&1; then exit 1; fi
+if mock_install_status=1 install_node <<< $'y\n2\n\nhttps://panel.example.org\n33\nnew-token' >/dev/null 2>&1; then exit 1; fi
+grep -Fxq 'install|https://panel.example.org|33|xray|vless|reuse-binaries' "$tmp/installs"
 [[ ! -e $NODE_CONFIG && ! -e $CONFIG_FILE ]]
 menu > "$tmp/screen" 2>&1 <<< $'1\n\nwrong\n1\ninvalid\nhttps://panel.example.com\n0invalid\n17\nfixture-token\nn\n\n0'
 grep -Fxq 'install|https://panel.example.com|17|singbox|hysteria|reuse-binaries' "$tmp/installs"
@@ -105,7 +106,7 @@ cmp "$NODE_CONFIG" "$tmp/before"
 if mock_install_status=1 update_node >/dev/null 2>&1; then exit 1; fi
 update_node >/dev/null
 [[ $(wc -l < "$tmp/upgrades") -eq 2 ]]
-menu > "$tmp/screen" 2>&1 <<< $'12\n1\n\n13\n99\n1\n1\n21\n1\n\n13\n22\n1\nY\n2\n2\n23\n1\nN\n\n0'
+menu > "$tmp/screen" 2>&1 <<< $'12\n1\n\n2\n\n99\n1\n1\n21\n\n\n2\n\n22\n1\nY\n2\n\n23\n1\nN\n\n0'
 printf '%s\n' 'https://panel.example.net|21|singbox|hysteria' 'https://panel.example.net|22|xray|vless' 'https://panel.example.net|23|xray|vless' > "$tmp/expected-binds"
 cmp -- "$tmp/expected-binds" "$tmp/binds"
 cmp -- "$tmp/old-config" "$CONFIG_FILE"
